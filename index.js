@@ -55,7 +55,7 @@ try {
 // Configurations
 const PHONE_NUMBER = process.env.PHONE_NUMBER || "94740196225";
 const API_BASE_URL = (process.env.API_BASE_URL || "https://cinesubz-api-gjty.onrender.com").replace(/\/+$/, '');
-const TARGET_GROUP_JID = process.env.TARGET_GROUP_JID || "120363433233156274@g.us";
+const TARGET_GROUP_JID = process.env.TARGET_GROUP_JID || "120363415702929363@g.us";
 
 // Anti-Spam Queue Config
 const QUEUE_COOLDOWN_MS = Number(process.env.QUEUE_COOLDOWN_MS || 15 * 60 * 1000);
@@ -77,6 +77,7 @@ let reconnecting = false;
 
 const downloadQueue = [];
 let isProcessingQueue = false;
+let currentActiveTask = null;
 const recentRequestMap = new Map();
 const requesterWindowMap = new Map();
 const groupCacheMap = new Map();
@@ -272,6 +273,26 @@ const pruneOldEntries = (now = Date.now()) => {
     }
 };
 
+// ================= LIVE BOT STATUS ENDPOINT =================
+app.get('/api/bot/status', (req, res) => {
+    const activeJob = isProcessingQueue ? 1 : 0;
+    const queuedCount = downloadQueue.length;
+    res.json({
+        status: true,
+        whatsapp_online: Boolean(sock && isSocketOpen),
+        is_processing: isProcessingQueue,
+        queued_count: queuedCount,
+        total_active_movies: activeJob + queuedCount,
+        current_movie: currentActiveTask ? {
+            title: currentActiveTask.movieTitle,
+            quality: currentActiveTask.quality || null,
+            type: currentActiveTask.type
+        } : null,
+        target_group_jid: TARGET_GROUP_JID,
+        updated_at: Date.now()
+    });
+});
+
 // ================= WEBHOOK ENDPOINT FOR FRAMEPLUSE FRONTEND =================
 app.post('/api/bot/send-movie', (req, res) => {
     if (BOT_API_KEY && req.headers['x-bot-key'] !== BOT_API_KEY) {
@@ -364,6 +385,7 @@ async function processQueue() {
     isProcessingQueue = true;
 
     const task = downloadQueue.shift();
+    currentActiveTask = task;
     const tagInfo = await resolveSafeMention(task.targetJid, task.tagNumber);
 
     try {
@@ -416,6 +438,7 @@ async function processQueue() {
     } catch (err) {
         console.error("❌ Queue Task Error:", err?.message || err);
     } finally {
+        currentActiveTask = null;
         cleanStorage();
         if (downloadQueue.length > 0) {
             console.log(`⏱️ Waiting ${JOB_DELAY_MS / 1000}s before next item...`);
