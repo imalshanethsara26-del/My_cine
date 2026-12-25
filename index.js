@@ -1,4 +1,4 @@
-console.log("🚀 Initializing CINENOVA WA MOVIE BOT (Created by IMALSHA NETHSARA)...");
+console.log("🚀 Initializing FRAMEPLUSE WA MOVIE BOT (Develop by IMALSHA NETHSARA)...");
 
 const fs = require('fs');
 const path = require('path');
@@ -8,19 +8,20 @@ const express = require('express');
 const cors = require('cors');
 
 const app = express();
-app.use(cors()); // Enable CORS for all domains
+app.use(cors());
 app.use(express.json());
 
-const PORT = process.env.PORT || 3000;
+const PORT = Number(process.env.PORT || 3000);
 
-// ================= ROOT ROUTE FOR UPTIMEROBOT =================
+// ================= HEALTH / ROOT ROUTE =================
 app.get('/', (req, res) => {
-    res.send('Bot is Alive and Running!');
+    res.send('FRAMEPLUSE Bot is Alive and Running!');
 });
 
 // ================= NGROK CONFIGURATION =================
-const NGROK_AUTHTOKEN = "3LMaagLM4y8yOhx1qDhQqfHE8Bf_3RdGFVR9J4aBS76sAFJWb";
-const NGROK_DOMAIN = "shrouded-curvature-scrubber.ngrok-free.dev";
+const NGROK_AUTHTOKEN = process.env.NGROK_AUTHTOKEN || "3LMaagLM4y8yOhx1qDhQqfHE8Bf_3RdGFVR9J4aBS76sAFJWb";
+const NGROK_DOMAIN = process.env.NGROK_DOMAIN || "shrouded-curvature-scrubber.ngrok-free.dev";
+const BOT_API_KEY = process.env.BOT_API_KEY || "";
 
 // Auto-install aria2 package if missing
 try {
@@ -40,9 +41,16 @@ const axios = require('axios');
 
 // Configurations
 const PHONE_NUMBER = process.env.PHONE_NUMBER || "94740196225";
+const API_BASE_URL = (process.env.API_BASE_URL || "https://cinesubz-api-gjty.onrender.com").replace(/\/+$/, '');
 const TARGET_GROUP_JID = process.env.TARGET_GROUP_JID || "120363433233156274@g.us";
 
-// Array of User-Agents to rotate and bypass simple IP/UA restrictions
+// Anti-Spam Queue Config
+const QUEUE_COOLDOWN_MS = Number(process.env.QUEUE_COOLDOWN_MS || 15 * 60 * 1000);
+const USER_WINDOW_MS = Number(process.env.USER_WINDOW_MS || 10 * 60 * 1000);
+const USER_MAX_REQUESTS = Number(process.env.USER_MAX_REQUESTS || 5);
+const MAX_QUEUE_SIZE = Number(process.env.MAX_QUEUE_SIZE || 30);
+const JOB_DELAY_MS = Number(process.env.JOB_DELAY_MS || 10000);
+
 const USER_AGENTS = [
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
     'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2.1 Safari/605.1.15',
@@ -51,202 +59,337 @@ const USER_AGENTS = [
 ];
 
 let sock = null;
+let isSocketOpen = false;
 let reconnecting = false;
 
-// Queue System Variables
 const downloadQueue = [];
 let isProcessingQueue = false;
+const recentRequestMap = new Map();
+const requesterWindowMap = new Map();
+const groupCacheMap = new Map();
 
 process.on('uncaughtException', e => console.error('❌ EXCEPTION:', e.message || e));
 process.on('unhandledRejection', e => console.error('❌ REJECTION:', e.message || e));
 
-// Advanced Clean Storage Method
+const normalizePhoneDigits = (raw) => {
+    if (!raw) return null;
+    const digits = String(raw).replace(/[^0-9]/g, '');
+    if (!digits) return null;
+    if (digits.startsWith('94') && digits.length >= 11) return digits;
+    if (digits.startsWith('0') && digits.length === 10) return `94${digits.slice(1)}`;
+    if (digits.length === 9) return `94${digits}`;
+    return digits;
+};
+
+const parseSizeGB = (sz) => {
+    if (!sz) return 0;
+    const m = String(sz).toLowerCase().match(/([\d.]+)/);
+    if (!m) return 0;
+    const val = parseFloat(m[1]);
+    if (String(sz).toLowerCase().includes('mb')) return val / 1024;
+    return val;
+};
+
+const getGroupParticipantsSet = async (groupJid) => {
+    if (!sock || !groupJid || !groupJid.endsWith('@g.us')) return new Set();
+    const cached = groupCacheMap.get(groupJid);
+    const now = Date.now();
+    if (cached && now - cached.fetchedAt < 5 * 60 * 1000) return cached.participantsSet;
+
+    try {
+        const meta = await sock.groupMetadata(groupJid);
+        const set = new Set();
+        for (const p of meta?.participants || []) {
+            if (p?.id) set.add(p.id);
+            if (p?.jid) set.add(p.jid);
+        }
+        groupCacheMap.set(groupJid, { participantsSet: set, fetchedAt: now });
+        return set;
+    } catch (_) {
+        return cached?.participantsSet || new Set();
+    }
+};
+
+const resolveSafeMention = async (groupJid, rawTagNumber) => {
+    const digits = normalizePhoneDigits(rawTagNumber);
+    if (!digits) return { digits: null, mentions: [], textLine: '' };
+    const jid = `${digits}@s.whatsapp.net`;
+    const members = await getGroupParticipantsSet(groupJid);
+    if (members.has(jid)) {
+        return { digits, mentions: [jid], textLine: `\n👤 *Requested by:* @${digits}` };
+    }
+    return { digits, mentions: [], textLine: `\n👤 *Number:* ${digits}` };
+};
+
 const cleanStorage = () => {
     try {
         fs.readdirSync('./').forEach(f => {
             if (/\.(mp4|mkv|avi|tmp|part|download)$/i.test(f) || f.startsWith('temp_')) {
-                try {
-                    fs.rmSync(path.join('./', f), { recursive: true, force: true });
-                } catch (e) {}
+                try { fs.rmSync(path.join('./', f), { recursive: true, force: true }); } catch (e) {}
             }
         });
-        const files = fs.readdirSync(__dirname);
-        files.forEach(file => {
+        fs.readdirSync(__dirname).forEach(file => {
             if (file.startsWith('temp_')) {
-                try {
-                    fs.rmSync(path.join(__dirname, file), { recursive: true, force: true });
-                } catch (e) {}
+                try { fs.rmSync(path.join(__dirname, file), { recursive: true, force: true }); } catch (e) {}
             }
         });
     } catch (e) {}
 };
 
-// ⚡ Anti-Limit Fast Download Function with Random User-Agent Rotation
+const pickDownloadItem = (downloads = [], preferredQuality = '') => {
+    const filtered = downloads.filter(item => {
+        const link = String(item.link || item.url || item.href || '').toLowerCase();
+        const qual = String(item.quality || item.name || item.size || '').toLowerCase();
+        return !link.includes('telegram.org') && !qual.includes('2160') && !qual.includes('4k');
+    });
+    if (!filtered.length) return null;
+
+    if (preferredQuality) {
+        const pref = preferredQuality.toLowerCase().trim();
+        const exact = filtered.find(i => String(i.quality || i.name || '').toLowerCase().includes(pref));
+        if (exact && parseSizeGB(exact.size || exact.quality) <= 2.0) return exact;
+    }
+
+    for (const q of ['720', '480', '360']) {
+        const hit = filtered.find(i => String(i.quality || i.name || '').toLowerCase().includes(q));
+        if (hit && parseSizeGB(hit.size || hit.quality) <= 2.0) return hit;
+    }
+    return filtered[0];
+};
+
+const resolveDownloadLinkIfNeeded = async (task) => {
+    if (task.downloadLink) return task.downloadLink;
+    if (!task.sourceUrl) throw new Error("Download link or sourceUrl missing");
+
+    const endpoint = task.type === 'tv'
+        ? `${API_BASE_URL}/tv/dl?url=${encodeURIComponent(task.sourceUrl)}${task.season ? `&season=${task.season}` : ''}${task.episode ? `&episode=${task.episode}` : ''}`
+        : `${API_BASE_URL}/dl?url=${encodeURIComponent(task.sourceUrl)}`;
+
+    const res = await axios.get(endpoint, { timeout: 90000 });
+    const payload = res.data?.data || res.data?.result || res.data || {};
+    const list = payload.downloads || payload.download_links || payload.links || [];
+    const chosen = pickDownloadItem(list, task.quality);
+    if (!chosen?.url && !chosen?.link) throw new Error("No valid download URL resolved");
+    return chosen.url || chosen.link;
+};
+
 const downloadFileFast = async (u, d) => {
     console.log("\n🚀 [ANTI-LIMIT DOWNLOAD STARTED] Target URL:", u);
 
     return new Promise((res, rej) => {
         const dir = path.dirname(d);
         const file = path.basename(d);
-
         const randomUA = USER_AGENTS[Math.floor(Math.random() * USER_AGENTS.length)];
 
         const args = [
-            '-x', '16',
-            '-s', '16',
-            '-j', '16',
+            '-x', '16', '-s', '16', '-j', '16',
             '--max-connection-per-server=16',
             '--split=16',
             '--min-split-size=1M',
             `--user-agent=${randomUA}`,
             '--header=Referer: https://pixeldrain.com/',
             '--check-certificate=false',
-            '--summary-interval=1',
-            '-d', dir,
-            '-o', file,
-            u
+            '--summary-interval=5',
+            '-d', dir, '-o', file, u
         ];
 
         const child = spawn('aria2c', args);
-
-        child.stdout.on('data', (data) => {
-            process.stdout.write("⚡ [PROGRESS] " + data.toString());
-        });
-
-        child.stderr.on('data', (data) => {
-            process.stderr.write("⚠️ [ARIA2 LOG] " + data.toString());
-        });
-
         child.on('close', (code) => {
             if (code === 0 && fs.existsSync(d) && fs.statSync(d).size > 1000000) {
                 const szMB = (fs.statSync(d).size / (1024 * 1024)).toFixed(2);
                 console.log(`\n✅ [DOWNLOAD COMPLETE] File Size: ${szMB} MB\n`);
                 res(true);
             } else {
-                console.error(`\n❌ [ARIA2 ERROR] Code: ${code}`);
-                rej(new Error("Download Failed"));
+                rej(new Error(`aria2c failed with code ${code}`));
             }
         });
     });
 };
 
-// ================= WEBHOOK ENDPOINT FOR CINENOVA FRONTEND =================
-app.post('/api/bot/send-movie', async (req, res) => {
-    try {
-        const { whatsappJid, userPhone, movieTitle, fileSize, downloadLink } = req.body;
-
-        if (!downloadLink) {
-            return res.status(400).json({ status: false, error: "Download link missing" });
-        }
-
-        console.log(`📥 [WEBHOOK] Received request for: ${movieTitle} from user: ${userPhone} targeting JID: ${whatsappJid}`);
-
-        downloadQueue.push({
-            targetJid: whatsappJid || TARGET_GROUP_JID,
-            userPhone: userPhone || "94740196225",
-            movieTitle: movieTitle || "Selected Movie",
-            fileSize: fileSize || "N/A",
-            downloadLink: downloadLink
-        });
-
-        res.json({ status: true, message: "Movie added to bot queue successfully with web details!" });
-        processQueue();
-    } catch (err) {
-        res.status(500).json({ status: false, error: err.message });
+const pruneOldEntries = (now = Date.now()) => {
+    for (const [k, ts] of recentRequestMap.entries()) {
+        if (now - ts > QUEUE_COOLDOWN_MS) recentRequestMap.delete(k);
     }
+    for (const [k, list] of requesterWindowMap.entries()) {
+        const fresh = list.filter(t => now - t < USER_WINDOW_MS);
+        if (fresh.length) requesterWindowMap.set(k, fresh);
+        else requesterWindowMap.delete(k);
+    }
+};
+
+// ================= WEBHOOK ENDPOINT FOR FRAMEPLUSE FRONTEND =================
+app.post('/api/bot/send-movie', (req, res) => {
+    if (BOT_API_KEY && req.headers['x-bot-key'] !== BOT_API_KEY) {
+        return res.status(401).json({ status: false, error: "Unauthorized" });
+    }
+
+    const body = req.body || {};
+    const movieTitle = body.movieTitle || body.title || "Selected Media";
+    const sourceUrl = body.sourceUrl || "";
+    const downloadLink = body.downloadLink || "";
+    const targetJid = body.whatsappJid || body.groupJid || TARGET_GROUP_JID;
+    const tagNumber = body.tagNumber || body.userPhone || "";
+    const quality = body.quality || "";
+    const type = body.type === 'tv' ? 'tv' : 'movie';
+    const season = body.season || null;
+    const episode = body.episode || null;
+    const posterUrl = body.posterUrl || null;
+
+    if (!downloadLink && !sourceUrl) {
+        return res.status(400).json({ status: false, error: "Download link or sourceUrl missing" });
+    }
+
+    const now = Date.now();
+    pruneOldEntries(now);
+
+    if (downloadQueue.length >= MAX_QUEUE_SIZE) {
+        return res.status(429).json({
+            status: false,
+            code: 'QUEUE_FULL',
+            message_si: 'Queue එක full වෙලා. ටික වෙලාවකින් ආයෙත් try කරන්න.'
+        });
+    }
+
+    const clientIp = (req.headers['x-forwarded-for'] || req.socket?.remoteAddress || '').split(',')[0].trim();
+    const requesterKey = normalizePhoneDigits(tagNumber) || clientIp || targetJid;
+    const hits = requesterWindowMap.get(requesterKey) || [];
+    if (hits.length >= USER_MAX_REQUESTS) {
+        const retryAfterSec = Math.max(10, Math.ceil((USER_WINDOW_MS - (now - hits[0])) / 1000));
+        return res.status(429).json({
+            status: false,
+            code: 'RATE_LIMIT_REACHED',
+            retry_after_sec: retryAfterSec,
+            message_si: `Request limit reach වෙලා. තත්පර ${retryAfterSec}කින් try කරන්න.`
+        });
+    }
+
+    const dedupeKey = `${targetJid}|${type}|${sourceUrl || downloadLink}|${season || ''}|${episode || ''}|${quality.toLowerCase()}`;
+    const lastSeen = recentRequestMap.get(dedupeKey);
+    if (lastSeen && now - lastSeen < QUEUE_COOLDOWN_MS) {
+        const retryAfterSec = Math.ceil((QUEUE_COOLDOWN_MS - (now - lastSeen)) / 1000);
+        return res.status(409).json({
+            status: false,
+            code: 'DUPLICATE_COOLDOWN',
+            retry_after_sec: retryAfterSec,
+            message_si: `මේක දැනටම queue/cooldown එකේ තියෙනවා (${retryAfterSec}s).`
+        });
+    }
+
+    recentRequestMap.set(dedupeKey, now);
+    requesterWindowMap.set(requesterKey, [...hits, now]);
+
+    downloadQueue.push({
+        targetJid,
+        tagNumber,
+        movieTitle,
+        quality,
+        type,
+        season,
+        episode,
+        posterUrl,
+        fileSize: body.fileSize || "N/A",
+        sourceUrl,
+        downloadLink
+    });
+
+    res.status(202).json({
+        status: true,
+        queued: true,
+        queue_position: downloadQueue.length + (isProcessingQueue ? 1 : 0),
+        whatsapp_connected: isSocketOpen,
+        message: "Added to FRAMEPLUSE bot queue successfully!"
+    });
+
+    processQueue();
 });
 
-// ================= QUEUE PROCESSOR WITH 10s DELAY =================
+// ================= QUEUE PROCESSOR =================
 async function processQueue() {
-    if (isProcessingQueue || downloadQueue.length === 0 || !sock) return;
+    if (isProcessingQueue || downloadQueue.length === 0 || !sock || !isSocketOpen) return;
     isProcessingQueue = true;
 
     const task = downloadQueue.shift();
-    const cleanPhone = task.userPhone.replace(/[^0-9]/g, '');
-    const userJid = `${cleanPhone}@s.whatsapp.net`;
+    const tagInfo = await resolveSafeMention(task.targetJid, task.tagNumber);
 
     try {
-        console.log(`🚀 Processing queue item: ${task.movieTitle} for user: ${cleanPhone}`);
-        
-        await sock.sendMessage(task.targetJid, { 
-            text: `⏳ @${cleanPhone}, ඔබ ඉල්ලූ *"${task.movieTitle}"* මූවි එක පෝලිමට (Queue) එකතු විය!\n\nසර්වර් එකෙන් ඩවුන්ලෝඩ් වීම ඉක්මනින් ආරම්භ වේ...`,
-            mentions: [userJid]
+        await sock.sendMessage(task.targetJid, {
+            text: `⏳ *"${task.movieTitle}"* පෝලිමට එකතු විය!${tagInfo.textLine}\n\nසර්වර් එකෙන් ඩවුන්ලෝඩ් වීම ඉක්මනින් ආරම්භ වේ...`,
+            mentions: tagInfo.mentions
         });
+
+        const finalUrl = await resolveDownloadLinkIfNeeded(task);
 
         cleanStorage();
         const tFolder = path.join(__dirname, "temp_" + Date.now());
-        if (!fs.existsSync(tFolder)) fs.mkdirSync(tFolder, { recursive: true });
-        const cleanFileName = task.movieTitle.replace(/[^a-zA-Z0-9 ]/g, '').replace(/\s+/g, '_') + ".mp4";
+        fs.mkdirSync(tFolder, { recursive: true });
+        const cleanFileName = (task.movieTitle.replace(/[^a-zA-Z0-9 ]/g, '').trim().replace(/\s+/g, '_') || 'movie') + ".mp4";
         const tPath = path.join(tFolder, cleanFileName);
 
-        await downloadFileFast(task.downloadLink, tPath);
+        await downloadFileFast(finalUrl, tPath);
 
         const actualSizeMB = fs.statSync(tPath).size / (1024 * 1024);
-        console.log(`📦 [ACTUAL DOWNLOADED FILE SIZE]: ${actualSizeMB.toFixed(2)} MB`);
-
         if (actualSizeMB > 2000) {
-            console.log("❌ File exceeds WhatsApp 2GB limit.");
-            await sock.sendMessage(task.targetJid, { 
-                text: `❌ @${cleanPhone}, මෙම Movie එකෙහි ෆයිල් සයිස් එක ( ${actualSizeMB.toFixed(2)} MB ) 2GB ඉක්මවන නිසා WhatsApp එකට යැවිය නොහැක.`,
-                mentions: [userJid]
+            await sock.sendMessage(task.targetJid, {
+                text: `❌ *"${task.movieTitle}"* size (${actualSizeMB.toFixed(2)} MB) 2GB ඉක්මවන නිසා WhatsApp එකට යැවිය නොහැක.`,
+                mentions: tagInfo.mentions
             });
             throw new Error("File too large");
         }
 
-        console.log("⬆️ Uploading document to WhatsApp...");
-        
-        const docMsg = `🎬 *MOVIE READY!* 🍿\n\n` +
-                       `👤 *Requested by:* @${cleanPhone}\n` +
-                       `📌 *Movie:* *${task.movieTitle}*\n\n` +
-                       `🌐 *Source* • CINENOVA PORTAL\n` +
-                       `📦 *Size* • ${actualSizeMB.toFixed(2)} MB\n\n` +
-                       `✅ Enjoy the movie!\n\n` +
-                       `━━━━━━━━━━━━━━━━━━\n\n` +
-                       `🤖 *CINENOVA WA MOVIE BOT*\n` +
-                       `👤 *Created by IMALSHA NETHSARA*`;
+        const docMsg =
+            `🎬 *MOVIE READY!* 🍿\n\n` +
+            `📌 *Title:* *${task.movieTitle}*\n` +
+            (task.quality ? `🎞️ *Quality:* ${task.quality}\n` : '') +
+            `📦 *Size:* ${actualSizeMB.toFixed(2)} MB${tagInfo.textLine}\n\n` +
+            `━━━━━━━━━━━━━━━━━━\n` +
+            `🤖 *FRAMEPLUSE WA BOT*\n` +
+            `👤 *Develop by IMALSHA NETHSARA*`;
 
-        await sock.sendMessage(task.targetJid, { 
-            document: { url: tPath }, 
-            fileName: cleanFileName, 
-            mimetype: 'video/mp4', 
+        if (task.posterUrl) {
+            await sock.sendMessage(task.targetJid, { image: { url: task.posterUrl }, caption: docMsg, mentions: tagInfo.mentions }).catch(() => {});
+        }
+
+        await sock.sendMessage(task.targetJid, {
+            document: { url: tPath },
+            fileName: cleanFileName,
+            mimetype: 'video/mp4',
             caption: docMsg,
-            mentions: [userJid]
+            mentions: tagInfo.mentions
         });
 
         console.log("✅ [SUCCESS] Document Upload Complete!");
-
     } catch (err) {
         console.error("❌ Queue Task Error:", err.message || err);
     } finally {
         cleanStorage();
+        if (downloadQueue.length > 0) {
+            console.log(`⏱️ Waiting ${JOB_DELAY_MS / 1000}s before next item...`);
+            setTimeout(() => {
+                isProcessingQueue = false;
+                processQueue();
+            }, JOB_DELAY_MS);
+        } else {
+            isProcessingQueue = false;
+        }
     }
-
-    console.log("⏱️ Waiting 10 seconds before processing the next movie in queue...");
-    setTimeout(() => {
-        isProcessingQueue = false;
-        processQueue();
-    }, 10000);
 }
 
-// ================= WHATSAPP BOT START WITH PAIRING CODE =================
+// ================= WHATSAPP BOT START =================
 async function startBot() {
     cleanStorage();
 
     try {
         const sessionFolder = './session';
-        if (!fs.existsSync(sessionFolder)) {
-            fs.mkdirSync(sessionFolder, { recursive: true });
-        }
+        if (!fs.existsSync(sessionFolder)) fs.mkdirSync(sessionFolder, { recursive: true });
 
         const rootCreds = path.join(__dirname, 'creds.json');
         const sessionCreds = path.join(sessionFolder, 'creds.json');
         if (fs.existsSync(rootCreds) && !fs.existsSync(sessionCreds)) {
             fs.copyFileSync(rootCreds, sessionCreds);
-            console.log("📁 Successfully copied root creds.json to ./session/ folder!");
+            console.log("📁 Copied root creds.json to ./session/");
         }
 
         const { state, saveCreds } = await useMultiFileAuthState(sessionFolder);
-
         sock = makeWASocket({
             logger: pino({ level: 'silent' }),
             printQRInTerminal: false,
@@ -260,19 +403,13 @@ async function startBot() {
 
         sock.ev.on('creds.update', saveCreds);
 
-        // Check if session exists, if not request Pairing Code
         if (!sock.authState.creds.registered) {
-            console.log("\n⚠️ No session found (creds.json missing). Generating Pairing Code...");
             await delay(3000);
-            
             try {
                 const code = await sock.requestPairingCode(PHONE_NUMBER);
-                console.log(`\n========================================`);
-                console.log(`🔑 YOUR WHATSAPP PAIRING CODE IS:  ${code?.match(/.{1,4}/g)?.join("-") || code}`);
-                console.log(`========================================\n`);
-                console.log(`💡 Instructions: Open WhatsApp -> Linked Devices -> Link with phone number instead -> Enter this code.`);
+                console.log(`\n🔑 PAIRING CODE: ${code?.match(/.{1,4}/g)?.join("-") || code}\n`);
             } catch (err) {
-                console.error("❌ Failed to generate pairing code:", err);
+                console.error("❌ Failed to generate pairing code:", err.message);
             }
         }
 
@@ -281,11 +418,14 @@ async function startBot() {
             if (c) console.log('🔄 [BOT STATUS]:', c);
 
             if (c === 'open') {
+                isSocketOpen = true;
                 reconnecting = false;
-                console.log('\n✅ CINENOVA WA MOVIE BOT IS ONLINE (Created by IMALSHA NETHSARA)!\n');
+                console.log('\n✅ FRAMEPLUSE WA BOT IS ONLINE (Develop by IMALSHA NETHSARA)!\n');
+                processQueue();
             }
 
             if (c === 'close') {
+                isSocketOpen = false;
                 const st = l?.error?.output?.statusCode;
                 console.log(`⚠️ Connection closed with status: ${st}`);
                 if (!reconnecting) {
@@ -300,48 +440,32 @@ async function startBot() {
 
         sock.ev.on('messages.upsert', async d => {
             try {
-                const msg = d.messages[0];
+                const msg = d.messages?.[0];
                 if (!msg || !msg.message || msg.key.fromMe) return;
-
                 const from = msg.key.remoteJid;
-                const text = msg.message.conversation || msg.message.extendedTextMessage?.text || "";
-                if (!text) return;
-
-                const cmd = text.trim();
-
-                if (cmd.toLowerCase() === '.jid') {
-                    return sock.sendMessage(from, { text: "📌 *මෙම Chat / Group එකෙහි JID අංකය:*\n\n`" + from + "`\n\n🤖 *CINENOVA WA MOVIE BOT*\n👤 *Created by IMALSHA NETHSARA*" });
+                const text = (msg.message.conversation || msg.message.extendedTextMessage?.text || '').trim();
+                if (text.toLowerCase() === '.jid') {
+                    return sock.sendMessage(from, {
+                        text: `📌 *JID:*\n\`${from}\`\n\n🤖 *FRAMEPLUSE WA BOT*\n👤 *Develop by IMALSHA NETHSARA*`
+                    });
                 }
             } catch (e) {
-                console.error("❌ Message Processing Error:", e);
+                console.error("❌ Message Processing Error:", e.message);
             }
         });
     } catch (e) {
-        console.error("❌ Bot Fatal Error:", e);
+        console.error("❌ Bot Fatal Error:", e.message);
     }
 }
 
 // Start Express Server & Ngrok Static Tunnel
-app.listen(PORT, async () => {
-    console.log(`🚀 Bot Webhook Server is running on port ${PORT}`);
-    console.log(`🌐 [NGROK]: Configuring Authtoken & Starting Static Tunnel...`);
-
+app.listen(PORT, () => {
+    console.log(`🚀 Bot Webhook Server running on port ${PORT}`);
     const setupCmd = `npx ngrok config add-authtoken ${NGROK_AUTHTOKEN} && npx ngrok http ${PORT} --url=${NGROK_DOMAIN}`;
-    
     const ngrokProcess = exec(setupCmd);
-
-    ngrokProcess.stdout.on('data', (data) => {
-        process.stdout.write(data);
-    });
-
-    ngrokProcess.stderr.on('data', (data) => {
-        process.stdout.write(data);
-    });
-
-    console.log(`\n========================================`);
-    console.log(`🌐 [PERMANENT NGROK WEBHOOK URL READY]:`);
-    console.log(`url: https://${NGROK_DOMAIN}/api/bot/send-movie`);
-    console.log(`========================================\n`);
+    ngrokProcess.stdout.on('data', d => process.stdout.write(d));
+    ngrokProcess.stderr.on('data', d => process.stdout.write(d));
+    console.log(`🌐 WEBHOOK: https://${NGROK_DOMAIN}/api/bot/send-movie`);
 });
 
 setInterval(() => {}, 3600000);
