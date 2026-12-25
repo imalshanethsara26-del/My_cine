@@ -19,8 +19,8 @@ app.get('/', (req, res) => {
 });
 
 // ================= NGROK CONFIGURATION =================
-const NGROK_AUTHTOKEN = process.env.NGROK_AUTHTOKEN || "3LMaagLM4y8yOhx1qDhQqfHE8Bf_3RdGFVR9J4aBS76sAFJWb";
-const NGROK_DOMAIN = process.env.NGROK_DOMAIN || "shrouded-curvature-scrubber.ngrok-free.dev";
+const NGROK_AUTHTOKEN = process.env.NGROK_AUTHTOKEN || "3NwxVgQW4xWwXVKarbzvV2YvZ4m_71coQjZm1o3FNW1o5uY5S";
+const NGROK_DOMAIN = process.env.NGROK_DOMAIN || "thicket-headboard-wind.ngrok-free.dev";
 const BOT_API_KEY = process.env.BOT_API_KEY || "";
 
 // Auto-install aria2 package if missing
@@ -484,11 +484,12 @@ async function startBot() {
 // Start Express Server & Ngrok Static Tunnel
 app.listen(PORT, () => {
     console.log(`🚀 Bot Webhook Server running on port ${PORT}`);
-    const setupCmd = `ngrok config add-authtoken ${NGROK_AUTHTOKEN} && ngrok http ${PORT} --url=${NGROK_DOMAIN}`;
+    const safeDomain = NGROK_DOMAIN.replace(/^https?:\/\//, '');
+    const setupCmd = `ngrok config add-authtoken ${NGROK_AUTHTOKEN} && ngrok http ${PORT} --url=https://${safeDomain}`;
     const ngrokProcess = exec(setupCmd);
     ngrokProcess.stdout.on('data', d => process.stdout.write(d));
     ngrokProcess.stderr.on('data', d => process.stdout.write(d));
-    console.log(`🌐 WEBHOOK: https://${NGROK_DOMAIN}/api/bot/send-movie`);
+    console.log(`🌐 WEBHOOK: https://${safeDomain}/api/bot/send-movie`);
 });
 
 setInterval(() => {}, 3600000);
