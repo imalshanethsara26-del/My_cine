@@ -45,6 +45,13 @@ const {
 const pino = require('pino');
 const axios = require('axios');
 
+let sharp = null;
+try {
+    sharp = require('sharp');
+} catch (_) {
+    sharp = null;
+}
+
 // Configurations
 const PHONE_NUMBER = process.env.PHONE_NUMBER || "94740196225";
 const API_BASE_URL = (process.env.API_BASE_URL || "https://cinesubz-api-gjty.onrender.com").replace(/\/+$/, '');
@@ -135,12 +142,36 @@ const safeSendMessage = async (jid, content) => {
     try {
         return await sock.sendMessage(jid, content);
     } catch (err) {
-        if (content?.mentions?.length) {
+        if (content?.mentions?.length || content?.jpegThumbnail) {
             const fallback = { ...content };
             delete fallback.mentions;
+            delete fallback.jpegThumbnail;
             return await sock.sendMessage(jid, fallback);
         }
         throw err;
+    }
+};
+
+const buildPosterThumbnail = async (posterUrl) => {
+    if (!posterUrl) return null;
+    try {
+        const res = await axios.get(posterUrl, {
+            responseType: 'arraybuffer',
+            timeout: 15000,
+            headers: { 'User-Agent': USER_AGENTS[0] }
+        });
+        const buf = Buffer.from(res.data);
+        if (!buf.length) return null;
+
+        if (sharp) {
+            return await sharp(buf)
+                .resize(300, 300, { fit: 'cover' })
+                .jpeg({ quality: 75 })
+                .toBuffer();
+        }
+        return buf.slice(0, 60000);
+    } catch (_) {
+        return null;
     }
 };
 
@@ -369,17 +400,17 @@ async function processQueue() {
             `🤖 *FRAMEPLUSE WA BOT*\n` +
             `👤 *Develop by IMALSHA NETHSARA*`;
 
-        if (task.posterUrl) {
-            await safeSendMessage(task.targetJid, { image: { url: task.posterUrl }, caption: docMsg, mentions: tagInfo.mentions }).catch(() => {});
-        }
-
-        await safeSendMessage(task.targetJid, {
+        const thumb = await buildPosterThumbnail(task.posterUrl);
+        const docPayload = {
             document: { url: tPath },
             fileName: cleanFileName,
             mimetype: 'video/mp4',
             caption: docMsg,
             mentions: tagInfo.mentions
-        });
+        };
+        if (thumb) docPayload.jpegThumbnail = thumb;
+
+        await safeSendMessage(task.targetJid, docPayload);
 
         console.log("✅ [SUCCESS] Document Upload Complete!");
     } catch (err) {
