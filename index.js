@@ -20,7 +20,7 @@ app.get('/', (req, res) => {
 
 // ================= NGROK CONFIGURATION =================
 const NGROK_AUTHTOKEN = process.env.NGROK_AUTHTOKEN || "3NwxVgQW4xWwXVKarbzvV2YvZ4m_71coQjZm1o3FNW1o5uY5S";
-const NGROK_DOMAIN = process.env.NGROK_DOMAIN || "thicket-headboard-wind.ngrok-free.dev";
+const NGROK_DOMAIN = (process.env.NGROK_DOMAIN || "thicket-headboard-wind.ngrok-free.dev").replace(/^https?:\/\//, '');
 const BOT_API_KEY = process.env.BOT_API_KEY || "";
 
 // Auto-install aria2 package if missing
@@ -74,8 +74,11 @@ const recentRequestMap = new Map();
 const requesterWindowMap = new Map();
 const groupCacheMap = new Map();
 
-process.on('uncaughtException', e => console.error('❌ EXCEPTION:', e.message || e));
-process.on('unhandledRejection', e => console.error('❌ REJECTION:', e.message || e));
+process.on('uncaughtException', e => console.error('❌ EXCEPTION:', e?.message || e));
+process.on('unhandledRejection', e => {
+    const msg = e?.message || String(e || '');
+    console.error('❌ REJECTION:', msg);
+});
 
 const normalizePhoneDigits = (raw) => {
     if (!raw) return null;
@@ -120,11 +123,25 @@ const resolveSafeMention = async (groupJid, rawTagNumber) => {
     const digits = normalizePhoneDigits(rawTagNumber);
     if (!digits) return { digits: null, mentions: [], textLine: '' };
     const jid = `${digits}@s.whatsapp.net`;
-    const members = await getGroupParticipantsSet(groupJid);
+    const members = await getGroupParticipantsSet(groupJid).catch(() => new Set());
     if (members.has(jid)) {
         return { digits, mentions: [jid], textLine: `\n👤 *Requested by:* @${digits}` };
     }
     return { digits, mentions: [], textLine: `\n👤 *Number:* ${digits}` };
+};
+
+const safeSendMessage = async (jid, content) => {
+    if (!sock || !isSocketOpen) throw new Error("WhatsApp socket is not connected");
+    try {
+        return await sock.sendMessage(jid, content);
+    } catch (err) {
+        if (content?.mentions?.length) {
+            const fallback = { ...content };
+            delete fallback.mentions;
+            return await sock.sendMessage(jid, fallback);
+        }
+        throw err;
+    }
 };
 
 const cleanStorage = () => {
@@ -200,6 +217,7 @@ const downloadFileFast = async (u, d) => {
         ];
 
         const child = spawn('aria2c', args);
+        child.on('error', err => rej(err));
         child.on('close', (code) => {
             if (code === 0 && fs.existsSync(d) && fs.statSync(d).size > 1000000) {
                 const szMB = (fs.statSync(d).size / (1024 * 1024)).toFixed(2);
@@ -318,7 +336,7 @@ async function processQueue() {
     const tagInfo = await resolveSafeMention(task.targetJid, task.tagNumber);
 
     try {
-        await sock.sendMessage(task.targetJid, {
+        await safeSendMessage(task.targetJid, {
             text: `⏳ *"${task.movieTitle}"* පෝලිමට එකතු විය!${tagInfo.textLine}\n\nසර්වර් එකෙන් ඩවුන්ලෝඩ් වීම ඉක්මනින් ආරම්භ වේ...`,
             mentions: tagInfo.mentions
         });
@@ -335,7 +353,7 @@ async function processQueue() {
 
         const actualSizeMB = fs.statSync(tPath).size / (1024 * 1024);
         if (actualSizeMB > 2000) {
-            await sock.sendMessage(task.targetJid, {
+            await safeSendMessage(task.targetJid, {
                 text: `❌ *"${task.movieTitle}"* size (${actualSizeMB.toFixed(2)} MB) 2GB ඉක්මවන නිසා WhatsApp එකට යැවිය නොහැක.`,
                 mentions: tagInfo.mentions
             });
@@ -352,10 +370,10 @@ async function processQueue() {
             `👤 *Develop by IMALSHA NETHSARA*`;
 
         if (task.posterUrl) {
-            await sock.sendMessage(task.targetJid, { image: { url: task.posterUrl }, caption: docMsg, mentions: tagInfo.mentions }).catch(() => {});
+            await safeSendMessage(task.targetJid, { image: { url: task.posterUrl }, caption: docMsg, mentions: tagInfo.mentions }).catch(() => {});
         }
 
-        await sock.sendMessage(task.targetJid, {
+        await safeSendMessage(task.targetJid, {
             document: { url: tPath },
             fileName: cleanFileName,
             mimetype: 'video/mp4',
@@ -365,7 +383,7 @@ async function processQueue() {
 
         console.log("✅ [SUCCESS] Document Upload Complete!");
     } catch (err) {
-        console.error("❌ Queue Task Error:", err.message || err);
+        console.error("❌ Queue Task Error:", err?.message || err);
     } finally {
         cleanStorage();
         if (downloadQueue.length > 0) {
@@ -427,7 +445,7 @@ async function startBot() {
                     const code = await sock.requestPairingCode(cleanPhone);
                     console.log(`\n🔑 PAIRING CODE: ${code?.match(/.{1,4}/g)?.join('-') || code}\n`);
                 } catch (err) {
-                    console.error("❌ Failed to generate pairing code:", err.message);
+                    console.error("❌ Failed to generate pairing code:", err?.message || err);
                     pairingRequested = false;
                 }
             }
@@ -468,28 +486,40 @@ async function startBot() {
                 const from = msg.key.remoteJid;
                 const text = (msg.message.conversation || msg.message.extendedTextMessage?.text || '').trim();
                 if (text.toLowerCase() === '.jid') {
-                    return sock.sendMessage(from, {
+                    await safeSendMessage(from, {
                         text: `📌 *JID:*\n\`${from}\`\n\n🤖 *FRAMEPLUSE WA BOT*\n👤 *Develop by IMALSHA NETHSARA*`
                     });
                 }
             } catch (e) {
-                console.error("❌ Message Processing Error:", e.message);
+                console.error("❌ Message Processing Error:", e?.message || e);
             }
         });
     } catch (e) {
-        console.error("❌ Bot Fatal Error:", e.message);
+        console.error("❌ Bot Fatal Error:", e?.message || e);
     }
 }
 
-// Start Express Server & Ngrok Static Tunnel
+// Start Express Server & Auto-Install Ngrok Static Tunnel
+const ensureNgrokAndStart = () => {
+    const installAndRun = `
+        if ! command -v ngrok >/dev/null 2>&1; then
+            echo "📦 Installing ngrok binary..."
+            curl -fsSL https://ngrok-agent.s3.amazonaws.com/ngrok.asc | tee /etc/apt/trusted.gpg.d/ngrok.asc >/dev/null &&
+            echo "deb https://ngrok-agent.s3.amazonaws.com buster main" | tee /etc/apt/sources.list.d/ngrok.list >/dev/null &&
+            apt-get -qq update && apt-get -qq install -y ngrok
+        fi &&
+        ngrok config add-authtoken ${NGROK_AUTHTOKEN} &&
+        ngrok http ${PORT} --url=https://${NGROK_DOMAIN}
+    `;
+    const ngrokProcess = exec(installAndRun, { shell: '/bin/bash' });
+    ngrokProcess.stdout?.on('data', d => process.stdout.write(d));
+    ngrokProcess.stderr?.on('data', d => process.stderr.write(d));
+    console.log(`🌐 WEBHOOK: https://${NGROK_DOMAIN}/api/bot/send-movie`);
+};
+
 app.listen(PORT, () => {
     console.log(`🚀 Bot Webhook Server running on port ${PORT}`);
-    const safeDomain = NGROK_DOMAIN.replace(/^https?:\/\//, '');
-    const setupCmd = `ngrok config add-authtoken ${NGROK_AUTHTOKEN} && ngrok http ${PORT} --url=https://${safeDomain}`;
-    const ngrokProcess = exec(setupCmd);
-    ngrokProcess.stdout.on('data', d => process.stdout.write(d));
-    ngrokProcess.stderr.on('data', d => process.stdout.write(d));
-    console.log(`🌐 WEBHOOK: https://${safeDomain}/api/bot/send-movie`);
+    ensureNgrokAndStart();
 });
 
 setInterval(() => {}, 3600000);
