@@ -1,16 +1,17 @@
 {
-  "name": "framepluse-wa-movie-bot",
+  "name": "framepluse-wa-bot",
   "version": "1.0.0",
-  "description": "FRAMEPLUSE WhatsApp Movie Bot developed by Imalsha Nethsara",
+  "description": "FRAMEPLUSE WhatsApp Movie Bot with Baileys, aria2c, and ngrok webhook bridge",
   "main": "index.js",
   "scripts": {
     "start": "node index.js"
   },
   "dependencies": {
-    "@whiskeysockets/baileys": "^6.7.24",
+    "@whiskeysockets/baileys": "6.7.24",
     "axios": "^1.7.9",
     "cors": "^2.8.5",
     "express": "^4.21.2",
-    "pino": "^9.6.0"
+    "pino": "^9.6.0",
+    "sharp": "^0.33.5"
   }
 }
