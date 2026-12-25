@@ -35,7 +35,13 @@ if (!global.crypto) {
     global.crypto = cryptoModule.webcrypto || cryptoModule;
 }
 
-const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, delay } = require('@whiskeysockets/baileys');
+const {
+    default: makeWASocket,
+    useMultiFileAuthState,
+    fetchLatestBaileysVersion,
+    DisconnectReason,
+    delay
+} = require('@whiskeysockets/baileys');
 const pino = require('pino');
 const axios = require('axios');
 
@@ -390,11 +396,17 @@ async function startBot() {
         }
 
         const { state, saveCreds } = await useMultiFileAuthState(sessionFolder);
+        const { version, isLatest } = await fetchLatestBaileysVersion().catch(() => ({ version: undefined, isLatest: false }));
+        console.log(`ℹ️ WA Version: ${version ? version.join('.') : 'default'} (latest: ${isLatest})`);
+
+        let pairingRequested = false;
+
         sock = makeWASocket({
+            version,
             logger: pino({ level: 'silent' }),
             printQRInTerminal: false,
             auth: state,
-            browser: ['Ubuntu', 'Chrome', '20.0.0.4'],
+            browser: ['Mac OS', 'Chrome', '124.0.0.0'],
             markOnlineOnConnect: false,
             mediaUploadTimeoutMs: 1200000,
             connectTimeoutMs: 1200000,
@@ -403,19 +415,22 @@ async function startBot() {
 
         sock.ev.on('creds.update', saveCreds);
 
-        if (!sock.authState.creds.registered) {
-            await delay(3000);
-            try {
-                const code = await sock.requestPairingCode(PHONE_NUMBER);
-                console.log(`\n🔑 PAIRING CODE: ${code?.match(/.{1,4}/g)?.join("-") || code}\n`);
-            } catch (err) {
-                console.error("❌ Failed to generate pairing code:", err.message);
-            }
-        }
-
         sock.ev.on('connection.update', async u => {
             const { connection: c, lastDisconnect: l } = u;
             if (c) console.log('🔄 [BOT STATUS]:', c);
+
+            if (c === 'connecting' && !sock.authState.creds.registered && !pairingRequested) {
+                pairingRequested = true;
+                await delay(2500);
+                try {
+                    const cleanPhone = String(PHONE_NUMBER || '').replace(/[^0-9]/g, '');
+                    const code = await sock.requestPairingCode(cleanPhone);
+                    console.log(`\n🔑 PAIRING CODE: ${code?.match(/.{1,4}/g)?.join('-') || code}\n`);
+                } catch (err) {
+                    console.error("❌ Failed to generate pairing code:", err.message);
+                    pairingRequested = false;
+                }
+            }
 
             if (c === 'open') {
                 isSocketOpen = true;
@@ -427,13 +442,21 @@ async function startBot() {
             if (c === 'close') {
                 isSocketOpen = false;
                 const st = l?.error?.output?.statusCode;
+                const payloadErr = l?.error?.output?.payload;
                 console.log(`⚠️ Connection closed with status: ${st}`);
+                if (payloadErr) console.log('ℹ️ Disconnect payload:', payloadErr);
+
+                if (st === DisconnectReason.loggedOut) {
+                    console.log("🛑 Logged out. Clearing ./session...");
+                    try { fs.rmSync(sessionFolder, { recursive: true, force: true }); } catch (_) {}
+                }
+
                 if (!reconnecting) {
                     reconnecting = true;
                     setTimeout(() => {
                         reconnecting = false;
                         startBot();
-                    }, 5000);
+                    }, st === 405 ? 10000 : 5000);
                 }
             }
         });
@@ -461,7 +484,7 @@ async function startBot() {
 // Start Express Server & Ngrok Static Tunnel
 app.listen(PORT, () => {
     console.log(`🚀 Bot Webhook Server running on port ${PORT}`);
-    const setupCmd = `npx ngrok config add-authtoken ${NGROK_AUTHTOKEN} && npx ngrok http ${PORT} --url=${NGROK_DOMAIN}`;
+    const setupCmd = `ngrok config add-authtoken ${NGROK_AUTHTOKEN} && ngrok http ${PORT} --url=${NGROK_DOMAIN}`;
     const ngrokProcess = exec(setupCmd);
     ngrokProcess.stdout.on('data', d => process.stdout.write(d));
     ngrokProcess.stderr.on('data', d => process.stdout.write(d));
