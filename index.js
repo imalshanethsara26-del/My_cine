@@ -214,18 +214,33 @@ const pickDownloadItem = (downloads = [], preferredQuality = '') => {
 
 const resolveDownloadLinkIfNeeded = async (task) => {
     if (task.downloadLink) return task.downloadLink;
-    if (!task.sourceUrl) throw new Error("Download link or sourceUrl missing");
 
-    const endpoint = task.type === 'tv'
-        ? `${API_BASE_URL}/tv/dl?url=${encodeURIComponent(task.sourceUrl)}${task.season ? `&season=${task.season}` : ''}${task.episode ? `&episode=${task.episode}` : ''}`
-        : `${API_BASE_URL}/dl?url=${encodeURIComponent(task.sourceUrl)}`;
+    const targetUrl = task.episodeUrl || task.sourceUrl;
+    if (!targetUrl) throw new Error("Download link, episodeUrl, or sourceUrl missing");
 
-    const res = await axios.get(endpoint, { timeout: 90000 });
-    const payload = res.data?.data || res.data?.result || res.data || {};
-    const list = payload.downloads || payload.download_links || payload.links || [];
-    const chosen = pickDownloadItem(list, task.quality);
-    if (!chosen?.url && !chosen?.link) throw new Error("No valid download URL resolved");
-    return chosen.url || chosen.link;
+    const endpoints = task.type === 'tv'
+        ? [
+            `${API_BASE_URL}/tv/dl?url=${encodeURIComponent(targetUrl)}${task.season ? `&season=${task.season}` : ''}${task.episode ? `&episode=${task.episode}` : ''}`,
+            `${API_BASE_URL}/dl?url=${encodeURIComponent(targetUrl)}`
+          ]
+        : [`${API_BASE_URL}/dl?url=${encodeURIComponent(targetUrl)}`];
+
+    let lastErr = null;
+    for (const endpoint of endpoints) {
+        try {
+            const res = await axios.get(endpoint, { timeout: 90000 });
+            const payload = res.data?.data || res.data?.result || res.data || {};
+            const list = payload.downloads || payload.download_links || payload.links || [];
+            const chosen = pickDownloadItem(list, task.quality);
+            const url = chosen?.url || chosen?.link || chosen?.href;
+            if (url) return url;
+        } catch (err) {
+            lastErr = err;
+            const status = err?.response?.status;
+            if (status !== 422 && status !== 404) throw err;
+        }
+    }
+    throw lastErr || new Error("No valid download URL resolved");
 };
 
 const downloadFileFast = async (u, d) => {
@@ -301,18 +316,25 @@ app.post('/api/bot/send-movie', (req, res) => {
 
     const body = req.body || {};
     const movieTitle = body.movieTitle || body.title || "Selected Media";
-    const sourceUrl = body.sourceUrl || "";
+    const sourceUrl = body.sourceUrl || body.series || "";
+    const episodeUrl = body.episodeUrl || body.episode_url || "";
     const downloadLink = body.downloadLink || "";
+    const downloadsArray = Array.isArray(body.downloads) ? body.downloads : [];
     const targetJid = body.whatsappJid || body.groupJid || TARGET_GROUP_JID;
     const tagNumber = body.tagNumber || body.userPhone || "";
     const quality = body.quality || "";
     const type = body.type === 'tv' ? 'tv' : 'movie';
     const season = body.season || null;
     const episode = body.episode || null;
-    const posterUrl = body.posterUrl || null;
+    const posterUrl = body.posterUrl || body.poster || null;
 
-    if (!downloadLink && !sourceUrl) {
-        return res.status(400).json({ status: false, error: "Download link or sourceUrl missing" });
+    const pickedFromBody = !downloadLink && downloadsArray.length
+        ? (pickDownloadItem(downloadsArray, quality)?.url || pickDownloadItem(downloadsArray, quality)?.link || "")
+        : "";
+    const resolvedInitialLink = downloadLink || pickedFromBody;
+
+    if (!resolvedInitialLink && !episodeUrl && !sourceUrl) {
+        return res.status(400).json({ status: false, error: "Download link, episodeUrl, or sourceUrl missing" });
     }
 
     const now = Date.now();
@@ -339,7 +361,7 @@ app.post('/api/bot/send-movie', (req, res) => {
         });
     }
 
-    const dedupeKey = `${targetJid}|${type}|${sourceUrl || downloadLink}|${season || ''}|${episode || ''}|${quality.toLowerCase()}`;
+    const dedupeKey = `${targetJid}|${type}|${episodeUrl || sourceUrl || resolvedInitialLink}|${season || ''}|${episode || ''}|${quality.toLowerCase()}`;
     const lastSeen = recentRequestMap.get(dedupeKey);
     if (lastSeen && now - lastSeen < QUEUE_COOLDOWN_MS) {
         const retryAfterSec = Math.ceil((QUEUE_COOLDOWN_MS - (now - lastSeen)) / 1000);
@@ -355,6 +377,7 @@ app.post('/api/bot/send-movie', (req, res) => {
     requesterWindowMap.set(requesterKey, [...hits, now]);
 
     downloadQueue.push({
+        _dedupeKey: dedupeKey,
         targetJid,
         tagNumber,
         movieTitle,
@@ -365,7 +388,8 @@ app.post('/api/bot/send-movie', (req, res) => {
         posterUrl,
         fileSize: body.fileSize || "N/A",
         sourceUrl,
-        downloadLink
+        episodeUrl,
+        downloadLink: resolvedInitialLink
     });
 
     res.status(202).json({
@@ -394,7 +418,7 @@ async function processQueue() {
             mentions: tagInfo.mentions
         });
 
-        const finalUrl = await resolveDownloadLinkIfNeeded(task);
+        let finalUrl = await resolveDownloadLinkIfNeeded(task);
 
         cleanStorage();
         const tFolder = path.join(__dirname, "temp_" + Date.now());
@@ -402,7 +426,18 @@ async function processQueue() {
         const cleanFileName = (task.movieTitle.replace(/[^a-zA-Z0-9 ]/g, '').trim().replace(/\s+/g, '_') || 'movie') + ".mp4";
         const tPath = path.join(tFolder, cleanFileName);
 
-        await downloadFileFast(finalUrl, tPath);
+        try {
+            await downloadFileFast(finalUrl, tPath);
+        } catch (dlErr) {
+            if (task.episodeUrl || task.sourceUrl) {
+                console.log("⚠️ Cached/initial link failed, re-resolving fresh link...");
+                const retryTask = { ...task, downloadLink: "" };
+                finalUrl = await resolveDownloadLinkIfNeeded(retryTask);
+                await downloadFileFast(finalUrl, tPath);
+            } else {
+                throw dlErr;
+            }
+        }
 
         const actualSizeMB = fs.statSync(tPath).size / (1024 * 1024);
         if (actualSizeMB > 2000) {
@@ -437,6 +472,13 @@ async function processQueue() {
         console.log("✅ [SUCCESS] Document Upload Complete!");
     } catch (err) {
         console.error("❌ Queue Task Error:", err?.message || err);
+        if (task?._dedupeKey) {
+            recentRequestMap.delete(task._dedupeKey);
+        }
+        await safeSendMessage(task.targetJid, {
+            text: `❌ *"${task.movieTitle}"* ඩවුන්ලෝඩ්/ලින්ක් දෝෂයක් නිසා queue එක cancel විය. නැවත try කරන්න.${tagInfo.textLine}`,
+            mentions: tagInfo.mentions
+        }).catch(() => {});
     } finally {
         currentActiveTask = null;
         cleanStorage();
