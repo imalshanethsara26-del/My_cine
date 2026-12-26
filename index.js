@@ -22,6 +22,7 @@ app.get('/', (req, res) => {
 const NGROK_AUTHTOKEN = process.env.NGROK_AUTHTOKEN || "3NwxVgQW4xWwXVKarbzvV2YvZ4m_71coQjZm1o3FNW1o5uY5S";
 const NGROK_DOMAIN = (process.env.NGROK_DOMAIN || "thicket-headboard-wind.ngrok-free.dev").replace(/^https?:\/\//, '');
 const BOT_API_KEY = process.env.BOT_API_KEY || "";
+const REQUEST_PORTAL_URL = process.env.REQUEST_PORTAL_URL || "https://framepluse.netlify.app";
 
 // Auto-install aria2 package if missing
 try {
@@ -64,6 +65,9 @@ const USER_MAX_REQUESTS = Number(process.env.USER_MAX_REQUESTS || 5);
 const MAX_QUEUE_SIZE = Number(process.env.MAX_QUEUE_SIZE || 30);
 const JOB_DELAY_MS = Number(process.env.JOB_DELAY_MS || 10000);
 
+// .movie search session TTL (3 minutes)
+const MOVIE_SEARCH_TTL_MS = 3 * 60 * 1000;
+
 const USER_AGENTS = [
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
     'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2.1 Safari/605.1.15',
@@ -81,6 +85,7 @@ let currentActiveTask = null;
 const recentRequestMap = new Map();
 const requesterWindowMap = new Map();
 const groupCacheMap = new Map();
+const movieSearchSessions = new Map(); // key: `${chatJid}:${senderJid}` -> { results, expiresAt }
 
 process.on('uncaughtException', e => console.error('❌ EXCEPTION:', e?.message || e));
 process.on('unhandledRejection', e => {
@@ -212,6 +217,65 @@ const pickDownloadItem = (downloads = [], preferredQuality = '') => {
     return filtered[0];
 };
 
+// ================= .MOVIE SEARCH & DETAILS HELPERS =================
+const searchMoviesFromApi = async (query) => {
+    const q = encodeURIComponent(query.trim());
+    const endpoints = [
+        `${API_BASE_URL}/search?q=${q}`,
+        `${API_BASE_URL}/movie/search?q=${q}`,
+        `${API_BASE_URL}/movies?search=${q}`
+    ];
+
+    for (const endpoint of endpoints) {
+        try {
+            const res = await axios.get(endpoint, { timeout: 30000 });
+            const raw = res.data?.data || res.data?.results || res.data?.movies || res.data || [];
+            const list = Array.isArray(raw) ? raw : (Array.isArray(raw.items) ? raw.items : []);
+            if (list.length) {
+                return list.slice(0, 10).map(item => ({
+                    title: item.title || item.name || item.movieTitle || 'Untitled',
+                    year: item.year || item.release_year || '',
+                    rating: item.rating || item.imdb || '',
+                    quality: item.quality || '',
+                    url: item.url || item.link || item.sourceUrl || '',
+                    type: String(item.type || '').toLowerCase().includes('tv') ? 'tv' : 'movie'
+                }));
+            }
+        } catch (_) {}
+    }
+    return [];
+};
+
+const fetchMovieDetailsFromApi = async (movieItem) => {
+    if (!movieItem?.url) return movieItem;
+    const encoded = encodeURIComponent(movieItem.url);
+    const endpoints = [
+        `${API_BASE_URL}/movie?url=${encoded}`,
+        `${API_BASE_URL}/details?url=${encoded}`,
+        `${API_BASE_URL}/info?url=${encoded}`
+    ];
+
+    for (const endpoint of endpoints) {
+        try {
+            const res = await axios.get(endpoint, { timeout: 30000 });
+            const info = res.data?.data || res.data?.result || res.data || {};
+            if (info && (info.title || info.plot || info.description || info.downloads)) {
+                return {
+                    ...movieItem,
+                    title: info.title || movieItem.title,
+                    year: info.year || movieItem.year,
+                    rating: info.rating || info.imdb || movieItem.rating,
+                    genres: Array.isArray(info.genres) ? info.genres.join(', ') : (info.genres || ''),
+                    runtime: info.runtime || info.duration || '',
+                    plot: info.plot || info.description || info.synopsis || '',
+                    downloads: info.downloads || info.download_links || info.links || []
+                };
+            }
+        } catch (_) {}
+    }
+    return movieItem;
+};
+
 const resolveDownloadLinkIfNeeded = async (task) => {
     if (task.downloadLink) return task.downloadLink;
 
@@ -285,6 +349,9 @@ const pruneOldEntries = (now = Date.now()) => {
         const fresh = list.filter(t => now - t < USER_WINDOW_MS);
         if (fresh.length) requesterWindowMap.set(k, fresh);
         else requesterWindowMap.delete(k);
+    }
+    for (const [k, session] of movieSearchSessions.entries()) {
+        if (now > session.expiresAt) movieSearchSessions.delete(k);
     }
 };
 
@@ -386,6 +453,7 @@ app.post('/api/bot/send-movie', (req, res) => {
         season,
         episode,
         posterUrl,
+        skipThumbnail: false,
         fileSize: body.fileSize || "N/A",
         sourceUrl,
         episodeUrl,
@@ -452,12 +520,12 @@ async function processQueue() {
             `🎬 *MOVIE READY!* 🍿\n\n` +
             `📌 *Title:* *${task.movieTitle}*\n` +
             (task.quality ? `🎞️ *Quality:* ${task.quality}\n` : '') +
-            `📦 *Size:* ${actualSizeMB.toFixed(2)} MB${tagInfo.textLine}\n\n` +
+            `📦 *Size:* ${actualSizeMB.toFixed(2)} MB${tagInfo.textLine}\n` +
+            `🌐 *Request Portal:* ${REQUEST_PORTAL_URL}\n\n` +
             `━━━━━━━━━━━━━━━━━━\n` +
             `🤖 *FRAMEPLUSE WA BOT*\n` +
             `👤 *Develop by IMALSHA NETHSARA*`;
 
-        const thumb = await buildPosterThumbnail(task.posterUrl);
         const docPayload = {
             document: { url: tPath },
             fileName: cleanFileName,
@@ -465,7 +533,11 @@ async function processQueue() {
             caption: docMsg,
             mentions: tagInfo.mentions
         };
-        if (thumb) docPayload.jpegThumbnail = thumb;
+
+        if (!task.skipThumbnail) {
+            const thumb = await buildPosterThumbnail(task.posterUrl);
+            if (thumb) docPayload.jpegThumbnail = thumb;
+        }
 
         await safeSendMessage(task.targetJid, docPayload);
 
@@ -580,11 +652,100 @@ async function startBot() {
                 const msg = d.messages?.[0];
                 if (!msg || !msg.message || msg.key.fromMe) return;
                 const from = msg.key.remoteJid;
+                const sender = msg.key.participant || from;
                 const text = (msg.message.conversation || msg.message.extendedTextMessage?.text || '').trim();
-                if (text.toLowerCase() === '.jid') {
+                const lower = text.toLowerCase();
+
+                if (lower === '.jid') {
                     await safeSendMessage(from, {
                         text: `📌 *JID:*\n\`${from}\`\n\n🤖 *FRAMEPLUSE WA BOT*\n👤 *Develop by IMALSHA NETHSARA*`
                     });
+                    return;
+                }
+
+                if (lower.startsWith('.movie')) {
+                    const query = text.slice(6).trim();
+                    if (!query) {
+                        await safeSendMessage(from, {
+                            text: `🎬 *Usage:* \`.movie <movie name>\`\nExample: \`.movie Avatar\``
+                        });
+                        return;
+                    }
+
+                    const results = await searchMoviesFromApi(query);
+                    if (!results.length) {
+                        await safeSendMessage(from, {
+                            text: `❌ *"${query}"* සඳහා results හමු නොවීය.`
+                        });
+                        return;
+                    }
+
+                    const sessionKey = `${from}:${sender}`;
+                    movieSearchSessions.set(sessionKey, {
+                        results,
+                        expiresAt: Date.now() + MOVIE_SEARCH_TTL_MS
+                    });
+
+                    const listText = results
+                        .map((m, idx) => `${idx + 1}. *${m.title}*${m.year ? ` (${m.year})` : ''}${m.rating ? ` ⭐ ${m.rating}` : ''}`)
+                        .join('\n');
+
+                    await safeSendMessage(from, {
+                        text: `🔎 *Search Results for:* *${query}*\n\n${listText}\n\n🔢 අදාළ Movie එකේ *number* එක reply කරන්න (විනාඩි 3ක් ඇතුළත).`
+                    });
+                    return;
+                }
+
+                // Handle number selection for active .movie search (details + queue document WITHOUT poster)
+                if (/^[0-9]{1,2}$/.test(text)) {
+                    const sessionKey = `${from}:${sender}`;
+                    const session = movieSearchSessions.get(sessionKey);
+                    if (session && Date.now() <= session.expiresAt) {
+                        const index = parseInt(text, 10) - 1;
+                        const picked = session.results[index];
+                        if (picked) {
+                            movieSearchSessions.delete(sessionKey);
+                            const details = await fetchMovieDetailsFromApi(picked);
+                            const chosenDl = pickDownloadItem(details.downloads || [], '');
+                            const dlUrl = chosenDl?.url || chosenDl?.link || chosenDl?.href || '';
+
+                            const infoMsg =
+                                `🎬 *${details.title}*\n` +
+                                (details.year ? `📅 *Year:* ${details.year}\n` : '') +
+                                (details.rating ? `⭐ *Rating:* ${details.rating}\n` : '') +
+                                (details.genres ? `🎭 *Genres:* ${details.genres}\n` : '') +
+                                (details.runtime ? `⏱️ *Runtime:* ${details.runtime}\n` : '') +
+                                (details.plot ? `\n📝 *Story:* ${details.plot}\n` : '') +
+                                (dlUrl ? `\n⬇️ *Download:* ${dlUrl}` : (details.url ? `\n🔗 *Link:* ${details.url}` : ''));
+
+                            await safeSendMessage(from, { text: infoMsg });
+
+                            const initialLink = dlUrl || '';
+                            if (initialLink || details.url) {
+                                const dedupeKey = `${TARGET_GROUP_JID}|movie|${details.url || initialLink}|||`;
+                                downloadQueue.push({
+                                    _dedupeKey: dedupeKey,
+                                    targetJid: TARGET_GROUP_JID,
+                                    tagNumber: '',
+                                    movieTitle: details.title,
+                                    quality: chosenDl?.quality || '',
+                                    type: 'movie',
+                                    season: null,
+                                    episode: null,
+                                    posterUrl: null,
+                                    skipThumbnail: true,
+                                    fileSize: chosenDl?.size || 'N/A',
+                                    sourceUrl: details.url || '',
+                                    episodeUrl: '',
+                                    downloadLink: initialLink
+                                });
+                                await safeSendMessage(from, {
+                                    text: `⏳ *"${details.title}"* queue එකට එකතු වුණා. Poster නැතුව document එක group එකට එයි.`
+                                });
+                                processQueue();
+                            }
+                        }
+                    }
                 }
             } catch (e) {
                 console.error("❌ Message Processing Error:", e?.message || e);
