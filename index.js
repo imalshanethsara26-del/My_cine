@@ -64,6 +64,7 @@ const USER_WINDOW_MS = Number(process.env.USER_WINDOW_MS || 10 * 60 * 1000);
 const USER_MAX_REQUESTS = Number(process.env.USER_MAX_REQUESTS || 5);
 const MAX_QUEUE_SIZE = Number(process.env.MAX_QUEUE_SIZE || 30);
 const JOB_DELAY_MS = Number(process.env.JOB_DELAY_MS || 10000);
+const DEFAULT_SPLIT_PART_MB = Number(process.env.SPLIT_PART_SIZE_MB || 200);
 
 // .movie search session TTL (3 minutes)
 const MOVIE_SEARCH_TTL_MS = 3 * 60 * 1000;
@@ -85,7 +86,7 @@ let currentActiveTask = null;
 const recentRequestMap = new Map();
 const requesterWindowMap = new Map();
 const groupCacheMap = new Map();
-const movieSearchSessions = new Map(); // key: `${chatJid}:${senderJid}` -> { results, expiresAt }
+const movieSearchSessions = new Map();
 
 process.on('uncaughtException', e => console.error('❌ EXCEPTION:', e?.message || e));
 process.on('unhandledRejection', e => {
@@ -215,6 +216,54 @@ const pickDownloadItem = (downloads = [], preferredQuality = '') => {
         if (hit && parseSizeGB(hit.size || hit.quality) <= 2.0) return hit;
     }
     return filtered[0];
+};
+
+// ================= CHUNK SPLIT HELPER (JOINABLE BINARY PARTS) =================
+const splitFileIntoParts = async (filePath, outDir, baseNameWithoutExt, partSizeMb = DEFAULT_SPLIT_PART_MB) => {
+    const partBytes = Math.max(50, Number(partSizeMb) || DEFAULT_SPLIT_PART_MB) * 1024 * 1024;
+    const totalSize = fs.statSync(filePath).size;
+    const totalParts = Math.ceil(totalSize / partBytes);
+    const parts = [];
+
+    const fd = fs.openSync(filePath, 'r');
+    try {
+        let partNum = 1;
+        let offset = 0;
+        const bufSize = 4 * 1024 * 1024;
+        const buf = Buffer.alloc(bufSize);
+
+        while (offset < totalSize) {
+            const partFileName = `${baseNameWithoutExt}_Part_${partNum}_of_${totalParts}.mp4`;
+            const partPath = path.join(outDir, partFileName);
+            const outFd = fs.openSync(partPath, 'w');
+
+            let remaining = Math.min(partBytes, totalSize - offset);
+            let written = 0;
+
+            while (remaining > 0) {
+                const toRead = Math.min(bufSize, remaining);
+                const bytesRead = fs.readSync(fd, buf, 0, toRead, offset);
+                if (bytesRead <= 0) break;
+                fs.writeSync(outFd, buf, 0, bytesRead);
+                offset += bytesRead;
+                remaining -= bytesRead;
+                written += bytesRead;
+            }
+            fs.closeSync(outFd);
+
+            parts.push({
+                partNumber: partNum,
+                totalParts,
+                fileName: partFileName,
+                filePath: partPath,
+                sizeMB: written / (1024 * 1024)
+            });
+            partNum++;
+        }
+    } finally {
+        fs.closeSync(fd);
+    }
+    return parts;
 };
 
 // ================= .MOVIE SEARCH & DETAILS HELPERS =================
@@ -368,7 +417,8 @@ app.get('/api/bot/status', (req, res) => {
         current_movie: currentActiveTask ? {
             title: currentActiveTask.movieTitle,
             quality: currentActiveTask.quality || null,
-            type: currentActiveTask.type
+            type: currentActiveTask.type,
+            splitParts: Boolean(currentActiveTask.splitParts)
         } : null,
         target_group_jid: TARGET_GROUP_JID,
         updated_at: Date.now()
@@ -394,6 +444,12 @@ app.post('/api/bot/send-movie', (req, res) => {
     const season = body.season || null;
     const episode = body.episode || null;
     const posterUrl = body.posterUrl || body.poster || null;
+
+    const splitParts = Boolean(
+        body.splitParts === true ||
+        String(body.splitMode || '').toLowerCase() === '200mb'
+    );
+    const partSizeMb = Number(body.partSizeMb) > 0 ? Number(body.partSizeMb) : DEFAULT_SPLIT_PART_MB;
 
     const pickedFromBody = !downloadLink && downloadsArray.length
         ? (pickDownloadItem(downloadsArray, quality)?.url || pickDownloadItem(downloadsArray, quality)?.link || "")
@@ -428,7 +484,7 @@ app.post('/api/bot/send-movie', (req, res) => {
         });
     }
 
-    const dedupeKey = `${targetJid}|${type}|${episodeUrl || sourceUrl || resolvedInitialLink}|${season || ''}|${episode || ''}|${quality.toLowerCase()}`;
+    const dedupeKey = `${targetJid}|${type}|${episodeUrl || sourceUrl || resolvedInitialLink}|${season || ''}|${episode || ''}|${quality.toLowerCase()}|${splitParts ? partSizeMb : 'single'}`;
     const lastSeen = recentRequestMap.get(dedupeKey);
     if (lastSeen && now - lastSeen < QUEUE_COOLDOWN_MS) {
         const retryAfterSec = Math.ceil((QUEUE_COOLDOWN_MS - (now - lastSeen)) / 1000);
@@ -457,7 +513,9 @@ app.post('/api/bot/send-movie', (req, res) => {
         fileSize: body.fileSize || "N/A",
         sourceUrl,
         episodeUrl,
-        downloadLink: resolvedInitialLink
+        downloadLink: resolvedInitialLink,
+        splitParts,
+        partSizeMb
     });
 
     res.status(202).json({
@@ -465,6 +523,8 @@ app.post('/api/bot/send-movie', (req, res) => {
         queued: true,
         queue_position: downloadQueue.length + (isProcessingQueue ? 1 : 0),
         whatsapp_connected: isSocketOpen,
+        splitParts,
+        partSizeMb,
         message: "Added to FRAMEPLUSE bot queue successfully!"
     });
 
@@ -481,8 +541,12 @@ async function processQueue() {
     const tagInfo = await resolveSafeMention(task.targetJid, task.tagNumber);
 
     try {
+        const splitNote = task.splitParts
+            ? `\n(ඔබ ඉල්ලූ පරිදි parts වශයෙන් ෆිල්ම් එක upload කරනු ලැබේ)`
+            : '';
+
         await safeSendMessage(task.targetJid, {
-            text: `⏳ *"${task.movieTitle}"* පෝලිමට එකතු විය!${tagInfo.textLine}\n\nසර්වර් එකෙන් ඩවුන්ලෝඩ් වීම ඉක්මනින් ආරම්භ වේ...`,
+            text: `⏳ *"${task.movieTitle}"* request එක ලැබුණා! පෝලිමට එකතු විය.${tagInfo.textLine}\n\nසර්වර් එකෙන් ඩවුන්ලෝඩ් වීම ඉක්මනින් ආරම්භ වේ...${splitNote}`,
             mentions: tagInfo.mentions
         });
 
@@ -491,7 +555,8 @@ async function processQueue() {
         cleanStorage();
         const tFolder = path.join(__dirname, "temp_" + Date.now());
         fs.mkdirSync(tFolder, { recursive: true });
-        const cleanFileName = (task.movieTitle.replace(/[^a-zA-Z0-9 ]/g, '').trim().replace(/\s+/g, '_') || 'movie') + ".mp4";
+        const baseName = task.movieTitle.replace(/[^a-zA-Z0-9 ]/g, '').trim().replace(/\s+/g, '_') || 'movie';
+        const cleanFileName = `${baseName}.mp4`;
         const tPath = path.join(tFolder, cleanFileName);
 
         try {
@@ -508,7 +573,7 @@ async function processQueue() {
         }
 
         const actualSizeMB = fs.statSync(tPath).size / (1024 * 1024);
-        if (actualSizeMB > 2000) {
+        if (!task.splitParts && actualSizeMB > 2000) {
             await safeSendMessage(task.targetJid, {
                 text: `❌ *"${task.movieTitle}"* size (${actualSizeMB.toFixed(2)} MB) 2GB ඉක්මවන නිසා WhatsApp එකට යැවිය නොහැක.`,
                 mentions: tagInfo.mentions
@@ -516,30 +581,56 @@ async function processQueue() {
             throw new Error("File too large");
         }
 
-        const docMsg =
-            `🎬 *MOVIE READY!* 🍿\n\n` +
-            `📌 *Title:* *${task.movieTitle}*\n` +
-            (task.quality ? `🎞️ *Quality:* ${task.quality}\n` : '') +
-            `📦 *Size:* ${actualSizeMB.toFixed(2)} MB${tagInfo.textLine}\n` +
-            `🌐 *Request Portal:* ${REQUEST_PORTAL_URL}\n\n` +
-            `━━━━━━━━━━━━━━━━━━\n` +
-            `🤖 *FRAMEPLUSE WA BOT*\n` +
-            `👤 *Develop by IMALSHA NETHSARA*`;
+        const thumb = !task.skipThumbnail ? await buildPosterThumbnail(task.posterUrl) : null;
 
-        const docPayload = {
-            document: { url: tPath },
-            fileName: cleanFileName,
-            mimetype: 'video/mp4',
-            caption: docMsg,
-            mentions: tagInfo.mentions
-        };
+        if (task.splitParts) {
+            const parts = await splitFileIntoParts(tPath, tFolder, baseName, task.partSizeMb);
+            for (const part of parts) {
+                const partLabel = `Part ${part.partNumber}/${part.totalParts}`;
+                const caption =
+                    `🎬 *MOVIE PART READY!* 🍿\n\n` +
+                    `📌 *Title:* *${task.movieTitle}*\n` +
+                    `🧩 *Part:* *${partLabel}*\n` +
+                    (task.quality ? `🎞️ *Quality:* ${task.quality}\n` : '') +
+                    `📦 *Part Size:* ${part.sizeMB.toFixed(2)} MB (Total: ${actualSizeMB.toFixed(2)} MB)${tagInfo.textLine}\n` +
+                    `🔗 *Join:* Linux/Mac: \`cat ${baseName}_Part_*_of_${part.totalParts}.mp4 > ${cleanFileName}\` | Windows: \`copy /b ... ${cleanFileName}\`\n` +
+                    `🌐 *Request Portal:* ${REQUEST_PORTAL_URL}\n\n` +
+                    `━━━━━━━━━━━━━━━━━━\n` +
+                    `🤖 *FRAMEPLUSE WA BOT*\n` +
+                    `👤 *Develop by IMALSHA NETHSARA*`;
 
-        if (!task.skipThumbnail) {
-            const thumb = await buildPosterThumbnail(task.posterUrl);
+                const docPayload = {
+                    document: { url: part.filePath },
+                    fileName: part.fileName,
+                    mimetype: 'video/mp4',
+                    caption,
+                    mentions: tagInfo.mentions
+                };
+                if (thumb) docPayload.jpegThumbnail = thumb;
+                await safeSendMessage(task.targetJid, docPayload);
+                await delay(2500);
+            }
+        } else {
+            const docMsg =
+                `🎬 *MOVIE READY!* 🍿\n\n` +
+                `📌 *Title:* *${task.movieTitle}*\n` +
+                (task.quality ? `🎞️ *Quality:* ${task.quality}\n` : '') +
+                `📦 *Size:* ${actualSizeMB.toFixed(2)} MB${tagInfo.textLine}\n` +
+                `🌐 *Request Portal:* ${REQUEST_PORTAL_URL}\n\n` +
+                `━━━━━━━━━━━━━━━━━━\n` +
+                `🤖 *FRAMEPLUSE WA BOT*\n` +
+                `👤 *Develop by IMALSHA NETHSARA*`;
+
+            const docPayload = {
+                document: { url: tPath },
+                fileName: cleanFileName,
+                mimetype: 'video/mp4',
+                caption: docMsg,
+                mentions: tagInfo.mentions
+            };
             if (thumb) docPayload.jpegThumbnail = thumb;
+            await safeSendMessage(task.targetJid, docPayload);
         }
-
-        await safeSendMessage(task.targetJid, docPayload);
 
         console.log("✅ [SUCCESS] Document Upload Complete!");
     } catch (err) {
@@ -696,7 +787,6 @@ async function startBot() {
                     return;
                 }
 
-                // Handle number selection for active .movie search (details + queue document WITHOUT poster)
                 if (/^[0-9]{1,2}$/.test(text)) {
                     const sessionKey = `${from}:${sender}`;
                     const session = movieSearchSessions.get(sessionKey);
@@ -722,7 +812,7 @@ async function startBot() {
 
                             const initialLink = dlUrl || '';
                             if (initialLink || details.url) {
-                                const dedupeKey = `${TARGET_GROUP_JID}|movie|${details.url || initialLink}|||`;
+                                const dedupeKey = `${TARGET_GROUP_JID}|movie|${details.url || initialLink}|||single`;
                                 downloadQueue.push({
                                     _dedupeKey: dedupeKey,
                                     targetJid: TARGET_GROUP_JID,
@@ -737,7 +827,9 @@ async function startBot() {
                                     fileSize: chosenDl?.size || 'N/A',
                                     sourceUrl: details.url || '',
                                     episodeUrl: '',
-                                    downloadLink: initialLink
+                                    downloadLink: initialLink,
+                                    splitParts: false,
+                                    partSizeMb: DEFAULT_SPLIT_PART_MB
                                 });
                                 await safeSendMessage(from, {
                                     text: `⏳ *"${details.title}"* queue එකට එකතු වුණා. Poster නැතුව document එක group එකට එයි.`
