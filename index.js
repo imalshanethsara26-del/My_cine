@@ -65,6 +65,7 @@ const USER_MAX_REQUESTS = Number(process.env.USER_MAX_REQUESTS || 5);
 const MAX_QUEUE_SIZE = Number(process.env.MAX_QUEUE_SIZE || 30);
 const JOB_DELAY_MS = Number(process.env.JOB_DELAY_MS || 10000);
 const DEFAULT_SPLIT_PART_MB = Number(process.env.SPLIT_PART_SIZE_MB || 200);
+const SPLIT_PART_DELAY_MS = Number(process.env.SPLIT_PART_DELAY_MS || 10000);
 
 // .movie search session TTL (3 minutes)
 const MOVIE_SEARCH_TTL_MS = 3 * 60 * 1000;
@@ -585,30 +586,39 @@ async function processQueue() {
 
         if (task.splitParts) {
             const parts = await splitFileIntoParts(tPath, tFolder, baseName, task.partSizeMb);
+
+            // Single summary message to reduce spam notifications
+            await safeSendMessage(task.targetJid, {
+                text: `📦 *${task.movieTitle}* — Parts *${parts.length}*ක් (≈${task.partSizeMb}MB) upload වේ. (Join: \`cat ${baseName}_Part_*_of_${parts.length}.mp4 > ${cleanFileName}\`)${tagInfo.textLine}`,
+                mentions: tagInfo.mentions
+            });
+
             for (const part of parts) {
+                const isFirst = part.partNumber === 1;
                 const partLabel = `Part ${part.partNumber}/${part.totalParts}`;
-                const caption =
-                    `🎬 *MOVIE PART READY!* 🍿\n\n` +
-                    `📌 *Title:* *${task.movieTitle}*\n` +
-                    `🧩 *Part:* *${partLabel}*\n` +
-                    (task.quality ? `🎞️ *Quality:* ${task.quality}\n` : '') +
-                    `📦 *Part Size:* ${part.sizeMB.toFixed(2)} MB (Total: ${actualSizeMB.toFixed(2)} MB)${tagInfo.textLine}\n` +
-                    `🔗 *Join:* Linux/Mac: \`cat ${baseName}_Part_*_of_${part.totalParts}.mp4 > ${cleanFileName}\` | Windows: \`copy /b ... ${cleanFileName}\`\n` +
-                    `🌐 *Request Portal:* ${REQUEST_PORTAL_URL}\n\n` +
-                    `━━━━━━━━━━━━━━━━━━\n` +
-                    `🤖 *FRAMEPLUSE WA BOT*\n` +
-                    `👤 *Develop by IMALSHA NETHSARA*`;
+                const caption = isFirst
+                    ? `🎬 *MOVIE READY (${partLabel})* 🍿\n\n` +
+                      `📌 *Title:* *${task.movieTitle}*\n` +
+                      (task.quality ? `🎞️ *Quality:* ${task.quality}\n` : '') +
+                      `📦 *Size:* ${part.sizeMB.toFixed(2)} MB (Total: ${actualSizeMB.toFixed(2)} MB)${tagInfo.textLine}\n` +
+                      `🔗 *Join:* Linux/Mac: \`cat ${baseName}_Part_*_of_${part.totalParts}.mp4 > ${cleanFileName}\` | Windows: \`copy /b ... ${cleanFileName}\`\n` +
+                      `🌐 *Request Portal:* ${REQUEST_PORTAL_URL}\n\n` +
+                      `🤖 *FRAMEPLUSE WA BOT* · *IMALSHA NETHSARA*`
+                    : `🎬 *${task.movieTitle}* — *${partLabel}* (${part.sizeMB.toFixed(2)} MB)`;
 
                 const docPayload = {
                     document: { url: part.filePath },
                     fileName: part.fileName,
                     mimetype: 'video/mp4',
                     caption,
-                    mentions: tagInfo.mentions
+                    mentions: isFirst ? tagInfo.mentions : []
                 };
-                if (thumb) docPayload.jpegThumbnail = thumb;
+                if (thumb && isFirst) docPayload.jpegThumbnail = thumb;
                 await safeSendMessage(task.targetJid, docPayload);
-                await delay(2500);
+
+                if (part.partNumber < parts.length) {
+                    await delay(SPLIT_PART_DELAY_MS);
+                }
             }
         } else {
             const docMsg =
