@@ -24,12 +24,21 @@ const NGROK_DOMAIN = (process.env.NGROK_DOMAIN || "thicket-headboard-wind.ngrok-
 const BOT_API_KEY = process.env.BOT_API_KEY || "";
 const REQUEST_PORTAL_URL = process.env.REQUEST_PORTAL_URL || "https://framepluse.netlify.app";
 
-// Auto-install aria2 package if missing
+// Auto-install aria2 & p7zip-full if missing
 try {
     execSync('which aria2c || (apt-get update && apt-get install -y aria2)', { stdio: 'ignore' });
     console.log("⚡ Aria2 Fast Downloader is Ready!");
 } catch (e) {
     console.log("⚠️ Aria2 check skipped.");
+}
+
+let has7z = false;
+try {
+    execSync('which 7z || (apt-get update && apt-get install -y p7zip-full)', { stdio: 'ignore' });
+    has7z = true;
+    console.log("📦 7z Archive Tool is Ready!");
+} catch (e) {
+    console.log("⚠️ 7z not available, falling back to raw parts.");
 }
 
 if (!global.crypto) {
@@ -211,7 +220,7 @@ const buildPosterThumbnail = async (posterUrl) => {
 const cleanStorage = () => {
     try {
         fs.readdirSync('./').forEach(f => {
-            if (/\.(mp4|mkv|avi|tmp|part|download)$/i.test(f) || /^\d{3}$/.test(f) || f.startsWith('temp_')) {
+            if (/\.(mp4|mkv|avi|zip|tmp|part|download)$/i.test(f) || f.startsWith('temp_')) {
                 try { fs.rmSync(path.join('./', f), { recursive: true, force: true }); } catch (e) {}
             }
         });
@@ -244,7 +253,17 @@ const pickDownloadItem = (downloads = [], preferredQuality = '') => {
     return filtered[0];
 };
 
-// ================= ZARCHIVER SPLIT HELPER (.001, .002, .003) =================
+// ================= ZIP STORE SPLIT HELPER (.zip PARTS) =================
+const wrapPartInZipStore = async (sourcePath, zipPath) => {
+    if (!has7z) return null;
+    await new Promise((resolve, reject) => {
+        const child = spawn('7z', ['a', '-tzip', '-mx=0', zipPath, sourcePath]);
+        child.on('error', reject);
+        child.on('close', code => code === 0 ? resolve() : reject(new Error(`7z exit ${code}`)));
+    });
+    return fs.existsSync(zipPath) ? zipPath : null;
+};
+
 const splitFileIntoParts = async (filePath, outDir, baseNameWithoutExt, partSizeMb = DEFAULT_SPLIT_PART_MB) => {
     const partBytes = Math.max(50, Number(partSizeMb) || DEFAULT_SPLIT_PART_MB) * 1024 * 1024;
     const totalSize = fs.statSync(filePath).size;
@@ -260,9 +279,9 @@ const splitFileIntoParts = async (filePath, outDir, baseNameWithoutExt, partSize
 
         while (offset < totalSize) {
             const padNum = String(partNum).padStart(3, '0');
-            const partFileName = `${baseNameWithoutExt}.mp4.${padNum}`;
-            const partPath = path.join(outDir, partFileName);
-            const outFd = fs.openSync(partPath, 'w');
+            const rawPartName = `${baseNameWithoutExt}.mp4.${padNum}`;
+            const rawPartPath = path.join(outDir, rawPartName);
+            const outFd = fs.openSync(rawPartPath, 'w');
 
             let remaining = Math.min(partBytes, totalSize - offset);
             let written = 0;
@@ -278,13 +297,25 @@ const splitFileIntoParts = async (filePath, outDir, baseNameWithoutExt, partSize
             }
             fs.closeSync(outFd);
 
+            const zipFileName = `${baseNameWithoutExt}_Part_${padNum}_of_${String(totalParts).padStart(3, '0')}.zip`;
+            const zipPath = path.join(outDir, zipFileName);
+            const zipped = await wrapPartInZipStore(rawPartPath, zipPath).catch(() => null);
+
+            const finalPath = zipped || rawPartPath;
+            const finalName = zipped ? zipFileName : rawPartName;
+            const finalMime = zipped ? 'application/zip' : 'application/octet-stream';
+
+            try { if (zipped) fs.unlinkSync(rawPartPath); } catch (_) {}
+
             parts.push({
                 partNumber: partNum,
                 totalParts,
                 padNum,
-                fileName: partFileName,
-                filePath: partPath,
-                sizeMB: written / (1024 * 1024)
+                fileName: finalName,
+                filePath: finalPath,
+                mimetype: finalMime,
+                isZip: Boolean(zipped),
+                sizeMB: fs.statSync(finalPath).size / (1024 * 1024)
             });
             partNum++;
         }
@@ -572,7 +603,7 @@ async function sendPartsSequentially(task, tagInfo, parts, actualSizeMB, thumb, 
         const caption =
             `🎬 *MOVIE PART READY!* 🍿\n\n` +
             `📌 *Title:* *${task.movieTitle}${epTag}*\n` +
-            `🧩 *Part:* *${partLabel}* (.\${part.padNum})\n` +
+            `🧩 *Part:* *${partLabel}* (${part.padNum})\n` +
             (task.quality ? `🎞️ *Quality:* ${task.quality}\n` : '') +
             `📦 *Part Size:* ${part.sizeMB.toFixed(2)} MB (Total: ${actualSizeMB.toFixed(2)} MB)${tagInfo.textLine}\n` +
             `🌐 *Request Portal:* ${REQUEST_PORTAL_URL}\n\n` +
@@ -583,7 +614,7 @@ async function sendPartsSequentially(task, tagInfo, parts, actualSizeMB, thumb, 
         const docPayload = {
             document: { url: part.filePath },
             fileName: part.fileName,
-            mimetype: 'application/octet-stream',
+            mimetype: part.mimetype || 'application/zip',
             caption,
             mentions: tagInfo.mentions
         };
@@ -605,7 +636,7 @@ async function sendPartsSequentially(task, tagInfo, parts, actualSizeMB, thumb, 
 // ================= QUEUE PROCESSOR =================
 async function runTaskWithTimeout(task, tagInfo) {
     const splitNote = task.splitParts
-        ? `\n(ඔබ ඉල්ලූ පරිදි ZArchiver .001 parts වශයෙන් upload කරනු ලැබේ)`
+        ? `\n(ඔබ ඉල්ලූ පරිදි ZIP parts වශයෙන් upload කරනු ලැබේ)`
         : '';
 
     await safeSendMessage(task.targetJid, {
