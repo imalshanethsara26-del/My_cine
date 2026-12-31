@@ -211,7 +211,7 @@ const buildPosterThumbnail = async (posterUrl) => {
 const cleanStorage = () => {
     try {
         fs.readdirSync('./').forEach(f => {
-            if (/\.(mp4|mkv|avi|tmp|part|download)$/i.test(f) || f.startsWith('temp_')) {
+            if (/\.(mp4|mkv|avi|tmp|part|download)$/i.test(f) || /^\d{3}$/.test(f) || f.startsWith('temp_')) {
                 try { fs.rmSync(path.join('./', f), { recursive: true, force: true }); } catch (e) {}
             }
         });
@@ -244,7 +244,7 @@ const pickDownloadItem = (downloads = [], preferredQuality = '') => {
     return filtered[0];
 };
 
-// ================= CHUNK SPLIT HELPER (JOINABLE BINARY PARTS) =================
+// ================= ZARCHIVER SPLIT HELPER (.001, .002, .003) =================
 const splitFileIntoParts = async (filePath, outDir, baseNameWithoutExt, partSizeMb = DEFAULT_SPLIT_PART_MB) => {
     const partBytes = Math.max(50, Number(partSizeMb) || DEFAULT_SPLIT_PART_MB) * 1024 * 1024;
     const totalSize = fs.statSync(filePath).size;
@@ -259,7 +259,8 @@ const splitFileIntoParts = async (filePath, outDir, baseNameWithoutExt, partSize
         const buf = Buffer.alloc(bufSize);
 
         while (offset < totalSize) {
-            const partFileName = `${baseNameWithoutExt}_Part_${partNum}_of_${totalParts}.mp4`;
+            const padNum = String(partNum).padStart(3, '0');
+            const partFileName = `${baseNameWithoutExt}.mp4.${padNum}`;
             const partPath = path.join(outDir, partFileName);
             const outFd = fs.openSync(partPath, 'w');
 
@@ -280,6 +281,7 @@ const splitFileIntoParts = async (filePath, outDir, baseNameWithoutExt, partSize
             parts.push({
                 partNumber: partNum,
                 totalParts,
+                padNum,
                 fileName: partFileName,
                 filePath: partPath,
                 sizeMB: written / (1024 * 1024)
@@ -570,7 +572,7 @@ async function sendPartsSequentially(task, tagInfo, parts, actualSizeMB, thumb, 
         const caption =
             `🎬 *MOVIE PART READY!* 🍿\n\n` +
             `📌 *Title:* *${task.movieTitle}${epTag}*\n` +
-            `🧩 *Part:* *${partLabel}*\n` +
+            `🧩 *Part:* *${partLabel}* (.\${part.padNum})\n` +
             (task.quality ? `🎞️ *Quality:* ${task.quality}\n` : '') +
             `📦 *Part Size:* ${part.sizeMB.toFixed(2)} MB (Total: ${actualSizeMB.toFixed(2)} MB)${tagInfo.textLine}\n` +
             `🌐 *Request Portal:* ${REQUEST_PORTAL_URL}\n\n` +
@@ -581,15 +583,15 @@ async function sendPartsSequentially(task, tagInfo, parts, actualSizeMB, thumb, 
         const docPayload = {
             document: { url: part.filePath },
             fileName: part.fileName,
-            mimetype: 'video/mp4',
+            mimetype: 'application/octet-stream',
             caption,
             mentions: tagInfo.mentions
         };
         if (thumb) docPayload.jpegThumbnail = thumb;
 
-        console.log(`📤 [PART QUEUE] Sending ${partLabel} (${part.sizeMB.toFixed(2)} MB)...`);
+        console.log(`📤 [PART QUEUE] Sending ${part.fileName} (${part.sizeMB.toFixed(2)} MB)...`);
         await safeSendMessage(task.targetJid, docPayload, 3);
-        console.log(`✅ [PART QUEUE] ${partLabel} sent!`);
+        console.log(`✅ [PART QUEUE] ${part.fileName} sent!`);
 
         if (partQueue.length > 0) {
             const restMs = getRandomPartDelayMs();
@@ -603,7 +605,7 @@ async function sendPartsSequentially(task, tagInfo, parts, actualSizeMB, thumb, 
 // ================= QUEUE PROCESSOR =================
 async function runTaskWithTimeout(task, tagInfo) {
     const splitNote = task.splitParts
-        ? `\n(ඔබ ඉල්ලූ පරිදි parts වශයෙන් ෆිල්ම් එක upload කරනු ලැබේ)`
+        ? `\n(ඔබ ඉල්ලූ පරිදි ZArchiver .001 parts වශයෙන් upload කරනු ලැබේ)`
         : '';
 
     await safeSendMessage(task.targetJid, {
