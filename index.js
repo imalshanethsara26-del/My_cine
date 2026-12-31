@@ -65,7 +65,9 @@ const USER_MAX_REQUESTS = Number(process.env.USER_MAX_REQUESTS || 5);
 const MAX_QUEUE_SIZE = Number(process.env.MAX_QUEUE_SIZE || 30);
 const JOB_DELAY_MS = Number(process.env.JOB_DELAY_MS || 10000);
 const DEFAULT_SPLIT_PART_MB = Number(process.env.SPLIT_PART_SIZE_MB || 200);
-const SPLIT_PART_DELAY_MS = Number(process.env.SPLIT_PART_DELAY_MS || 10000);
+const SPLIT_PART_MIN_DELAY_MS = Math.max(1000, Number(process.env.SPLIT_PART_MIN_DELAY_MS || 1000));
+const SPLIT_PART_MAX_DELAY_MS = Math.max(SPLIT_PART_MIN_DELAY_MS, Number(process.env.SPLIT_PART_MAX_DELAY_MS || 15000));
+const TASK_TIMEOUT_MS = Number(process.env.TASK_TIMEOUT_MS || 25 * 60 * 1000);
 
 // .movie search session TTL (3 minutes)
 const MOVIE_SEARCH_TTL_MS = 3 * 60 * 1000;
@@ -84,6 +86,7 @@ let reconnecting = false;
 const downloadQueue = [];
 let isProcessingQueue = false;
 let currentActiveTask = null;
+let lastErrorMessage = null;
 const recentRequestMap = new Map();
 const requesterWindowMap = new Map();
 const groupCacheMap = new Map();
@@ -94,6 +97,13 @@ process.on('unhandledRejection', e => {
     const msg = e?.message || String(e || '');
     console.error('❌ REJECTION:', msg);
 });
+
+const getRandomPartDelayMs = () => {
+    return Math.floor(
+        SPLIT_PART_MIN_DELAY_MS +
+        Math.random() * (SPLIT_PART_MAX_DELAY_MS - SPLIT_PART_MIN_DELAY_MS + 1)
+    );
+};
 
 const normalizePhoneDigits = (raw) => {
     if (!raw) return null;
@@ -145,19 +155,34 @@ const resolveSafeMention = async (groupJid, rawTagNumber) => {
     return { digits, mentions: [], textLine: `\n👤 *Number:* ${digits}` };
 };
 
-const safeSendMessage = async (jid, content) => {
-    if (!sock || !isSocketOpen) throw new Error("WhatsApp socket is not connected");
-    try {
-        return await sock.sendMessage(jid, content);
-    } catch (err) {
-        if (content?.mentions?.length || content?.jpegThumbnail) {
-            const fallback = { ...content };
-            delete fallback.mentions;
-            delete fallback.jpegThumbnail;
-            return await sock.sendMessage(jid, fallback);
-        }
-        throw err;
+const waitForSocketOpen = async (maxWaitMs = 45000) => {
+    const start = Date.now();
+    while ((!sock || !isSocketOpen) && Date.now() - start < maxWaitMs) {
+        await delay(1000);
     }
+    if (!sock || !isSocketOpen) throw new Error("WhatsApp socket is not connected");
+};
+
+const safeSendMessage = async (jid, content, retries = 3) => {
+    let lastErr = null;
+    for (let attempt = 1; attempt <= retries; attempt++) {
+        try {
+            await waitForSocketOpen(45000);
+            return await sock.sendMessage(jid, content);
+        } catch (err) {
+            lastErr = err;
+            if (attempt < retries && (content?.mentions?.length || content?.jpegThumbnail)) {
+                const fallback = { ...content };
+                if (attempt === 2) delete fallback.mentions;
+                content = fallback;
+            }
+            if (attempt < retries) {
+                console.log(`⚠️ Send retry ${attempt}/${retries} for ${jid}: ${err?.message || err}`);
+                await delay(3000 * attempt);
+            }
+        }
+    }
+    throw lastErr;
 };
 
 const buildPosterThumbnail = async (posterUrl) => {
@@ -419,8 +444,10 @@ app.get('/api/bot/status', (req, res) => {
             title: currentActiveTask.movieTitle,
             quality: currentActiveTask.quality || null,
             type: currentActiveTask.type,
-            splitParts: Boolean(currentActiveTask.splitParts)
+            splitParts: Boolean(currentActiveTask.splitParts),
+            activePart: currentActiveTask.activePart || null
         } : null,
+        last_error: lastErrorMessage,
         target_group_jid: TARGET_GROUP_JID,
         updated_at: Date.now()
     });
@@ -532,7 +559,120 @@ app.post('/api/bot/send-movie', (req, res) => {
     processQueue();
 });
 
+// ================= PER-PART QUEUE SENDER (1-15s RANDOM REST) =================
+async function sendPartsSequentially(task, tagInfo, parts, actualSizeMB, thumb, epTag) {
+    const partQueue = [...parts];
+    while (partQueue.length > 0) {
+        const part = partQueue.shift();
+        const partLabel = `Part ${part.partNumber}/${part.totalParts}`;
+        task.activePart = partLabel;
+
+        const caption =
+            `🎬 *MOVIE PART READY!* 🍿\n\n` +
+            `📌 *Title:* *${task.movieTitle}${epTag}*\n` +
+            `🧩 *Part:* *${partLabel}*\n` +
+            (task.quality ? `🎞️ *Quality:* ${task.quality}\n` : '') +
+            `📦 *Part Size:* ${part.sizeMB.toFixed(2)} MB (Total: ${actualSizeMB.toFixed(2)} MB)${tagInfo.textLine}\n` +
+            `🌐 *Request Portal:* ${REQUEST_PORTAL_URL}\n\n` +
+            `━━━━━━━━━━━━━━━━━━\n` +
+            `🤖 *FRAMEPLUSE WA BOT*\n` +
+            `👤 *Develop by IMALSHA NETHSARA*`;
+
+        const docPayload = {
+            document: { url: part.filePath },
+            fileName: part.fileName,
+            mimetype: 'video/mp4',
+            caption,
+            mentions: tagInfo.mentions
+        };
+        if (thumb) docPayload.jpegThumbnail = thumb;
+
+        console.log(`📤 [PART QUEUE] Sending ${partLabel} (${part.sizeMB.toFixed(2)} MB)...`);
+        await safeSendMessage(task.targetJid, docPayload, 3);
+        console.log(`✅ [PART QUEUE] ${partLabel} sent!`);
+
+        if (partQueue.length > 0) {
+            const restMs = getRandomPartDelayMs();
+            console.log(`🛌 [PART QUEUE] Resting ${(restMs / 1000).toFixed(1)}s before next part...`);
+            await delay(restMs);
+        }
+    }
+    task.activePart = null;
+}
+
 // ================= QUEUE PROCESSOR =================
+async function runTaskWithTimeout(task, tagInfo) {
+    const splitNote = task.splitParts
+        ? `\n(ඔබ ඉල්ලූ පරිදි parts වශයෙන් ෆිල්ම් එක upload කරනු ලැබේ)`
+        : '';
+
+    await safeSendMessage(task.targetJid, {
+        text: `⏳ *"${task.movieTitle}"* request එක ලැබුණා! පෝලිමට එකතු විය.${tagInfo.textLine}\n\nසර්වර් එකෙන් ඩවුන්ලෝඩ් වීම ඉක්මනින් ආරම්භ වේ...${splitNote}`,
+        mentions: tagInfo.mentions
+    });
+
+    let finalUrl = await resolveDownloadLinkIfNeeded(task);
+
+    cleanStorage();
+    const tFolder = path.join(__dirname, "temp_" + Date.now());
+    fs.mkdirSync(tFolder, { recursive: true });
+    const baseName = task.movieTitle.replace(/[^a-zA-Z0-9 ]/g, '').trim().replace(/\s+/g, '_') || 'movie';
+    const cleanFileName = `${baseName}.mp4`;
+    const tPath = path.join(tFolder, cleanFileName);
+
+    try {
+        await downloadFileFast(finalUrl, tPath);
+    } catch (dlErr) {
+        if (task.episodeUrl || task.sourceUrl) {
+            console.log("⚠️ Cached/initial link failed, re-resolving fresh link...");
+            const retryTask = { ...task, downloadLink: "" };
+            finalUrl = await resolveDownloadLinkIfNeeded(retryTask);
+            await downloadFileFast(finalUrl, tPath);
+        } else {
+            throw dlErr;
+        }
+    }
+
+    const actualSizeMB = fs.statSync(tPath).size / (1024 * 1024);
+    if (!task.splitParts && actualSizeMB > 2000) {
+        await safeSendMessage(task.targetJid, {
+            text: `❌ *"${task.movieTitle}"* size (${actualSizeMB.toFixed(2)} MB) 2GB ඉක්මවන නිසා WhatsApp එකට යැවිය නොහැක.`,
+            mentions: tagInfo.mentions
+        });
+        throw new Error("File too large");
+    }
+
+    const thumb = !task.skipThumbnail ? await buildPosterThumbnail(task.posterUrl) : null;
+    const epTag = task.type === 'tv' && (task.season || task.episode)
+        ? ` (S${task.season || '?'}E${task.episode || '?'})`
+        : '';
+
+    if (task.splitParts) {
+        const parts = await splitFileIntoParts(tPath, tFolder, baseName, task.partSizeMb);
+        await sendPartsSequentially(task, tagInfo, parts, actualSizeMB, thumb, epTag);
+    } else {
+        const docMsg =
+            `🎬 *MOVIE READY!* 🍿\n\n` +
+            `📌 *Title:* *${task.movieTitle}${epTag}*\n` +
+            (task.quality ? `🎞️ *Quality:* ${task.quality}\n` : '') +
+            `📦 *Size:* ${actualSizeMB.toFixed(2)} MB${tagInfo.textLine}\n` +
+            `🌐 *Request Portal:* ${REQUEST_PORTAL_URL}\n\n` +
+            `━━━━━━━━━━━━━━━━━━\n` +
+            `🤖 *FRAMEPLUSE WA BOT*\n` +
+            `👤 *Develop by IMALSHA NETHSARA*`;
+
+        const docPayload = {
+            document: { url: tPath },
+            fileName: cleanFileName,
+            mimetype: 'video/mp4',
+            caption: docMsg,
+            mentions: tagInfo.mentions
+        };
+        if (thumb) docPayload.jpegThumbnail = thumb;
+        await safeSendMessage(task.targetJid, docPayload, 3);
+    }
+}
+
 async function processQueue() {
     if (isProcessingQueue || downloadQueue.length === 0 || !sock || !isSocketOpen) return;
     isProcessingQueue = true;
@@ -541,118 +681,28 @@ async function processQueue() {
     currentActiveTask = task;
     const tagInfo = await resolveSafeMention(task.targetJid, task.tagNumber);
 
+    let timer = null;
     try {
-        const splitNote = task.splitParts
-            ? `\n(ඔබ ඉල්ලූ පරිදි parts වශයෙන් ෆිල්ම් එක upload කරනු ලැබේ)`
-            : '';
-
-        await safeSendMessage(task.targetJid, {
-            text: `⏳ *"${task.movieTitle}"* request එක ලැබුණා! පෝලිමට එකතු විය.${tagInfo.textLine}\n\nසර්වර් එකෙන් ඩවුන්ලෝඩ් වීම ඉක්මනින් ආරම්භ වේ...${splitNote}`,
-            mentions: tagInfo.mentions
-        });
-
-        let finalUrl = await resolveDownloadLinkIfNeeded(task);
-
-        cleanStorage();
-        const tFolder = path.join(__dirname, "temp_" + Date.now());
-        fs.mkdirSync(tFolder, { recursive: true });
-        const baseName = task.movieTitle.replace(/[^a-zA-Z0-9 ]/g, '').trim().replace(/\s+/g, '_') || 'movie';
-        const cleanFileName = `${baseName}.mp4`;
-        const tPath = path.join(tFolder, cleanFileName);
-
-        try {
-            await downloadFileFast(finalUrl, tPath);
-        } catch (dlErr) {
-            if (task.episodeUrl || task.sourceUrl) {
-                console.log("⚠️ Cached/initial link failed, re-resolving fresh link...");
-                const retryTask = { ...task, downloadLink: "" };
-                finalUrl = await resolveDownloadLinkIfNeeded(retryTask);
-                await downloadFileFast(finalUrl, tPath);
-            } else {
-                throw dlErr;
-            }
-        }
-
-        const actualSizeMB = fs.statSync(tPath).size / (1024 * 1024);
-        if (!task.splitParts && actualSizeMB > 2000) {
-            await safeSendMessage(task.targetJid, {
-                text: `❌ *"${task.movieTitle}"* size (${actualSizeMB.toFixed(2)} MB) 2GB ඉක්මවන නිසා WhatsApp එකට යැවිය නොහැක.`,
-                mentions: tagInfo.mentions
-            });
-            throw new Error("File too large");
-        }
-
-        const thumb = !task.skipThumbnail ? await buildPosterThumbnail(task.posterUrl) : null;
-
-        if (task.splitParts) {
-            const parts = await splitFileIntoParts(tPath, tFolder, baseName, task.partSizeMb);
-
-            // Single summary message to reduce spam notifications
-            await safeSendMessage(task.targetJid, {
-                text: `📦 *${task.movieTitle}* — Parts *${parts.length}*ක් (≈${task.partSizeMb}MB) upload වේ. (Join: \`cat ${baseName}_Part_*_of_${parts.length}.mp4 > ${cleanFileName}\`)${tagInfo.textLine}`,
-                mentions: tagInfo.mentions
-            });
-
-            for (const part of parts) {
-                const isFirst = part.partNumber === 1;
-                const partLabel = `Part ${part.partNumber}/${part.totalParts}`;
-                const caption = isFirst
-                    ? `🎬 *MOVIE READY (${partLabel})* 🍿\n\n` +
-                      `📌 *Title:* *${task.movieTitle}*\n` +
-                      (task.quality ? `🎞️ *Quality:* ${task.quality}\n` : '') +
-                      `📦 *Size:* ${part.sizeMB.toFixed(2)} MB (Total: ${actualSizeMB.toFixed(2)} MB)${tagInfo.textLine}\n` +
-                      `🔗 *Join:* Linux/Mac: \`cat ${baseName}_Part_*_of_${part.totalParts}.mp4 > ${cleanFileName}\` | Windows: \`copy /b ... ${cleanFileName}\`\n` +
-                      `🌐 *Request Portal:* ${REQUEST_PORTAL_URL}\n\n` +
-                      `🤖 *FRAMEPLUSE WA BOT* · *IMALSHA NETHSARA*`
-                    : `🎬 *${task.movieTitle}* — *${partLabel}* (${part.sizeMB.toFixed(2)} MB)`;
-
-                const docPayload = {
-                    document: { url: part.filePath },
-                    fileName: part.fileName,
-                    mimetype: 'video/mp4',
-                    caption,
-                    mentions: isFirst ? tagInfo.mentions : []
-                };
-                if (thumb && isFirst) docPayload.jpegThumbnail = thumb;
-                await safeSendMessage(task.targetJid, docPayload);
-
-                if (part.partNumber < parts.length) {
-                    await delay(SPLIT_PART_DELAY_MS);
-                }
-            }
-        } else {
-            const docMsg =
-                `🎬 *MOVIE READY!* 🍿\n\n` +
-                `📌 *Title:* *${task.movieTitle}*\n` +
-                (task.quality ? `🎞️ *Quality:* ${task.quality}\n` : '') +
-                `📦 *Size:* ${actualSizeMB.toFixed(2)} MB${tagInfo.textLine}\n` +
-                `🌐 *Request Portal:* ${REQUEST_PORTAL_URL}\n\n` +
-                `━━━━━━━━━━━━━━━━━━\n` +
-                `🤖 *FRAMEPLUSE WA BOT*\n` +
-                `👤 *Develop by IMALSHA NETHSARA*`;
-
-            const docPayload = {
-                document: { url: tPath },
-                fileName: cleanFileName,
-                mimetype: 'video/mp4',
-                caption: docMsg,
-                mentions: tagInfo.mentions
-            };
-            if (thumb) docPayload.jpegThumbnail = thumb;
-            await safeSendMessage(task.targetJid, docPayload);
-        }
-
+        await Promise.race([
+            runTaskWithTimeout(task, tagInfo),
+            new Promise((_, reject) => {
+                timer = setTimeout(() => reject(new Error("Task timeout exceeded")), TASK_TIMEOUT_MS);
+            })
+        ]);
+        lastErrorMessage = null;
         console.log("✅ [SUCCESS] Document Upload Complete!");
     } catch (err) {
-        console.error("❌ Queue Task Error:", err?.message || err);
+        lastErrorMessage = err?.message || String(err);
+        console.error("❌ Queue Task Error:", lastErrorMessage);
         if (task?._dedupeKey) {
             recentRequestMap.delete(task._dedupeKey);
         }
         await safeSendMessage(task.targetJid, {
-            text: `❌ *"${task.movieTitle}"* ඩවුන්ලෝඩ්/ලින්ක් දෝෂයක් නිසා queue එක cancel විය. නැවත try කරන්න.${tagInfo.textLine}`,
+            text: `❌ *"${task.movieTitle}"* ඩවුන්ලෝඩ්/අප්ලෝඩ් දෝෂයක් නිසා queue එක cancel විය. නැවත try කරන්න.${tagInfo.textLine}`,
             mentions: tagInfo.mentions
-        }).catch(() => {});
+        }, 1).catch(() => {});
     } finally {
+        if (timer) clearTimeout(timer);
         currentActiveTask = null;
         cleanStorage();
         if (downloadQueue.length > 0) {
